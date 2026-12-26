@@ -256,27 +256,28 @@ fn mounted<R>(dev: &str, f: impl FnOnce(&str) -> Res<R>) -> Res<R> {
     r
 }
 
-/// Grows the partition before its file system, and shrinks it after, so stopping halfway never cuts off files.
+/// Looks for damage first, before anything changes. Then grows the partition before its file system, and shrinks
+/// it after, so stopping halfway never cuts off files.
 pub fn resize(d: &Disk, p: &Partition, fs: &str, len: u64) -> Res<()> {
     let dev = part_path(d.index, p.number);
+    drop(lock(d, p.span)?);
+    match fs {
+        "ext4" => tool_or("The file system has problems. Repair it first", "e2fsck", &["-f", "-p", &dev], 1)?,
+        "NTFS" => tool("The file system has problems. Repair it in Windows first", "ntfsresize", &["--info", "--force", &dev])?,
+        "btrfs" => tool("The file system has problems", "btrfs", &["check", "--readonly", &dev])?,
+        _ => return Err(format!("{fs} partitions cannot be resized here.")),
+    };
     let grow = len > p.span.len;
-    if grow { set_length(d, p, len)? } else { drop(lock(d, p.span)?) }
+    if grow {
+        set_length(d, p, len)?;
+    }
     let fail = if grow { "The partition is larger now, but its file system is not" } else { "It could not be made smaller" };
     match fs {
-        "ext4" => {
-            tool_or("The file system has problems. Repair it first", "e2fsck", &["-f", "-p", &dev], 1)?;
-            tool(fail, "resize2fs", &[&dev, &format!("{}K", len / 1024)])?;
-        }
-        "NTFS" => {
-            // The first looks for damage. After a resize NTFS asks for a check, which only the doubled --force accepts.
-            tool("The file system has problems. Repair it in Windows first", "ntfsresize", &["--info", "--force", &dev])?;
-            tool(fail, "ntfsresize", &["--force", "--force", "--size", &len.to_string(), &dev])?;
-        }
-        "btrfs" => {
-            mounted(&dev, |at| tool(fail, "btrfs", &["filesystem", "resize", &if grow { "max".into() } else { len.to_string() }, at]))?;
-        }
-        _ => return Err(format!("{fs} partitions cannot be resized here.")),
-    }
+        "ext4" => tool(fail, "resize2fs", &[&dev, &format!("{}K", len / 1024)])?,
+        // After a resize NTFS asks for a check, which only the doubled --force accepts. It was checked above.
+        "NTFS" => tool(fail, "ntfsresize", &["--force", "--force", "--size", &len.to_string(), &dev])?,
+        _ => mounted(&dev, |at| tool(fail, "btrfs", &["filesystem", "resize", &if grow { "max".into() } else { len.to_string() }, at]))?,
+    };
     let _ = tool("udev", "udevadm", &["settle", "--timeout=10"]);
     if grow { Ok(()) } else { set_length(d, p, len) }
 }
