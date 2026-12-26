@@ -4,7 +4,7 @@ use crate::{
     disk::{self, Disk, Partition, Style, Volume, snapshot},
     gpt::crc32,
     layout::{MIB, Span},
-    ops::{BASIC, Op, Step, find},
+    ops::{BASIC, Job, Op, Step, With, find},
     rescue, tools,
 };
 use std::{path::PathBuf, process::Command};
@@ -100,7 +100,36 @@ fn format(d: &Disk, v: &Volume, span: Span, fs: &str, label: &str, quick: bool) 
     disk::set_mbr(&raw.0, span.start, Some(mbr_type(fs)), false).map_err(say("Could not update the partition table"))
 }
 
-pub fn run(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
+/// What Windows' own tools print is passed on.
+fn tool(d: &Disk, p: &Partition, job: Job) -> Res<String> {
+    let v = p.vol.as_ref().ok_or("Windows cannot use this partition.")?;
+    let letter = v.mounts.iter().find(|m| m.len() == 3).and_then(|m| m.chars().next());
+    // Most of them take a volume without a letter too.
+    let drive = letter.map_or(v.path.trim_end_matches('\\').to_string(), |c| format!("{c}:"));
+    match job {
+        Job::Check => tools::check(&drive, false),
+        Job::Repair => tools::check(&drive, true),
+        Job::ToNtfs => tools::to_ntfs(&drive, &v.label),
+        Job::Optimize => tools::optimize(&drive),
+        Job::Encrypt => tools::bitlocker_on(&drive),
+        Job::Decrypt => tools::bitlocker_off(&drive),
+        Job::RepairBoot => tools::repair_boot(d, letter.ok_or("Give this partition a letter first.")?),
+    }
+}
+
+pub fn run(d: &Disk, op: &Op, progress: Progress) -> Res<String> {
+    match op {
+        Op::Tool { at, job } => tool(d, &d.parts[find(d, *at)?], *job),
+        Op::ToGpt => tools::convert_windows_disk(d),
+        Op::Replace(With::Rescue(letter)) => {
+            let app = std::env::current_exe().map_err(say("Could not find the app"))?;
+            rescue::build(d, &app, *letter, progress).map(|_| "The rescue USB is ready. Start a PC from it and RustyDisk opens by itself.".into())
+        }
+        _ => change(d, op, progress).map(|_| String::new()),
+    }
+}
+
+fn change(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
     let whole = Span { start: 0, len: d.size };
     let table = "Could not update the partition table";
     let raw = || copy::Raw::disk(d.index, true).map_err(say("Could not open the disk"));
@@ -160,6 +189,7 @@ pub fn run(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
         }
         Op::Letter { at, letter } => disk::set_letter(vol(at)?, *letter).map_err(say("Could not change the letter")),
         Op::Active { at } => disk::set_mbr(&raw()?.0, *at, None, true).map_err(say(table)),
+        Op::FormatDisk { .. } | Op::Replace(_) | Op::ToGpt | Op::Tool { .. } => unreachable!("handled before this"),
     }
 }
 

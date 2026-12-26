@@ -331,6 +331,61 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
     }
 }
 
+/// A line in a right-click menu.
+pub struct Item {
+    pub icon: u16,
+    pub text: String,
+    pub danger: bool,
+}
+
+/// Shows a menu and waits for a choice.
+pub fn menu(hwnd: HWND, at: POINT, items: &[Item]) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    unsafe {
+        let m = CreatePopupMenu();
+        let brush = CreateSolidBrush(THEME.get().panel);
+        SetMenuInfo(m, &MENUINFO { cbSize: mem::size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND, hbrBack: brush, ..mem::zeroed() });
+        for (n, i) in items.iter().enumerate() {
+            let mut text = wide(&i.text);
+            // Drawn here, but the text goes along for screen readers.
+            let info = MENUITEMINFOW {
+                cbSize: mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STRING, fType: MFT_OWNERDRAW,
+                wID: n as u32 + 1, dwItemData: i as *const Item as usize, dwTypeData: text.as_mut_ptr(), ..mem::zeroed()
+            };
+            InsertMenuItemW(m, n as u32, 1, &info);
+        }
+        let chosen = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, hwnd, ptr::null());
+        DestroyMenu(m);
+        DeleteObject(brush as _);
+        (chosen > 0).then(|| chosen as usize - 1)
+    }
+}
+
+pub fn measure_menu(hwnd: HWND, m: &mut MEASUREITEMSTRUCT) {
+    let item = unsafe { &*(m.itemData as *const Item) };
+    // Windows adds some room of its own for a check mark.
+    (m.itemWidth, m.itemHeight) = ((text_width(hwnd, &item.text) + px(44)) as u32, px(32) as u32);
+}
+
+pub fn draw_menu(d: &DRAWITEMSTRUCT) {
+    let t = THEME.get();
+    let (item, mut r, hot) = (unsafe { &*(d.itemData as *const Item) }, d.rcItem, d.itemState & ODS_SELECTED != 0);
+    fill(d.hDC, &r, if hot { t.raised } else { t.panel });
+    unsafe {
+        SetBkMode(d.hDC, TRANSPARENT as _);
+        SetTextColor(d.hDC, if item.danger { t.danger } else { t.text });
+        let old = SelectObject(d.hDC, FONTS.get()[3] as _);
+        r.left += px(12);
+        DrawTextW(d.hDC, [item.icon, 0].as_ptr(), 1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(d.hDC, FONTS.get()[0] as _);
+        r.left += px(28);
+        DrawTextW(d.hDC, wide(&item.text).as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(d.hDC, old);
+    }
+}
+
 thread_local! {
     static HOT: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
     static BUTTON: Cell<isize> = const { Cell::new(0) };

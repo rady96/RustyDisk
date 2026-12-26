@@ -18,10 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
-        part: [app, gpt, mbr]
+        part: [app, gpt, mbr, sizes]
         exclude:
           - { os: windows-latest, part: gpt }
           - { os: windows-latest, part: mbr }
+          - { os: windows-latest, part: sizes }
         include:
           - { os: windows-latest, part: disks }
           - { os: windows-latest, part: stress }
@@ -44,7 +45,7 @@ jobs:
         run: cargo test --locked --test vhd stress -- --ignored --test-threads=1 --nocapture
       - if: runner.os != 'Windows' && matrix.part != 'app'
         timeout-minutes: 12
-        run: cargo test --locked --test images --config "target.'cfg(unix)'.runner='sudo env CI=1 RUSTYDISK_TRACE=1'" -- --ignored --test-threads=1 --nocapture ${{ matrix.part }} the_running
+        run: cargo test --locked --test images --config "target.'cfg(unix)'.runner='sudo env CI=1 RUSTYDISK_TRACE=1'" -- --ignored --test-threads=1 --nocapture ${{ matrix.part }} the_running ${{ matrix.part != 'sizes' && '--skip sizes' || '' }}
       - if: matrix.part == 'app'
         run: cargo test --locked --lib
       - if: runner.os != 'Windows' && matrix.part == 'app'

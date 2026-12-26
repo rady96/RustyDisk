@@ -1,5 +1,5 @@
 //! What a disk looks like. The same on every system.
-use crate::layout::Span;
+use crate::layout::{MIB, Span, align_down, human};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -8,7 +8,7 @@ pub enum Style {
     Raw,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Partition {
     pub number: u32,
     pub span: Span,
@@ -20,7 +20,17 @@ pub struct Partition {
     pub vol: Option<Volume>,
 }
 
-#[derive(Clone, Debug)]
+impl Partition {
+    /// Enough to tell it apart in a list of changes.
+    pub fn title(&self) -> String {
+        let letter = self.vol.as_ref().and_then(|v| v.mounts.iter().find(|m| m.len() == 3 && m.ends_with(":\\"))).map_or("", |m| &m[..2]);
+        let label = self.vol.as_ref().map_or("", |v| v.label.as_str());
+        let name = [letter, label].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        if name.is_empty() { format!("partition {} ({})", self.number, human(self.span.len)) } else { format!("partition {name} ({})", human(self.span.len)) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Disk {
     pub index: u32,
     pub model: String,
@@ -41,6 +51,15 @@ impl Disk {
         self.parts.iter().map(|p| p.span).collect()
     }
 
+    /// Free space right behind a partition, which it can grow into, in whole megabytes.
+    pub fn room_after(&self, p: &Partition) -> u64 {
+        if self.extended.is_some_and(|e| p.span.start >= e.start && p.span.start < e.end()) {
+            return 0;
+        }
+        let next = self.parts.iter().map(|o| o.span).chain(self.extended).filter(|s| s.start >= p.span.end()).map(|s| s.start).min();
+        align_down(next.unwrap_or(u64::MAX).min(self.usable.end()).saturating_sub(p.span.end()), MIB)
+    }
+
     /// Same hardware with the same partition table. Used to stop if a disk changed under us.
     pub fn same_as(&self, o: &Disk) -> bool {
         let key = |d: &Disk| d.parts.iter().map(|p| (p.number, p.span, p.kind)).collect::<Vec<_>>();
@@ -50,7 +69,7 @@ impl Disk {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Volume {
     /// `\\?\Volume{guid}\` on Windows, `/dev/...` elsewhere.
     pub path: String,

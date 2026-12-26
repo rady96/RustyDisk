@@ -1,14 +1,14 @@
 //! Reading and changing disks on Linux. Disks are numbered by their device number.
 use crate::{
     copy::Res,
-    disk::Volume,
-    unix::{Found, space, tool, user_command},
+    disk::{Disk, Partition, Volume},
+    unix::{Found, lock, set_length, space, tool, tool_or, user_command},
 };
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{fd::AsRawFd, unix::fs::{DirBuilderExt, OpenOptionsExt}},
     path::Path,
     thread::sleep,
     time::Duration,
@@ -222,6 +222,63 @@ pub fn rescan(index: u32) {
             let _ = tool("mount", "mount", &[&at]);
         }
     }
+}
+
+/// Looks for file system errors. With `fix`, repairs them.
+pub fn check(index: u32, number: u32, fs: &str, fix: bool) -> Res<String> {
+    let dev = part_path(index, number);
+    let (program, args): (_, &[&str]) = match (fs, fix) {
+        ("ext4" | "ext3" | "ext2", false) => ("e2fsck", &["-f", "-n"]),
+        ("ext4" | "ext3" | "ext2", true) => ("e2fsck", &["-f", "-y"]),
+        ("FAT32", false) => ("fsck.fat", &["-n"]),
+        ("FAT32", true) => ("fsck.fat", &["-a"]),
+        ("exFAT", false) => ("fsck.exfat", &["-n"]),
+        ("exFAT", true) => ("fsck.exfat", &["-y"]),
+        ("NTFS", false) => ("ntfsfix", &["-n"]),
+        ("NTFS", true) => ("ntfsfix", &[]),
+        ("btrfs", false) => ("btrfs", &["check", "--readonly"]),
+        // Its own authors warn against the repair mode.
+        ("btrfs", true) => return Err("btrfs partitions can only be checked, not repaired.".into()),
+        _ => return Err(format!("{fs} partitions cannot be checked here.")),
+    };
+    tool_or(if fix { "Not everything could be repaired" } else { "Problems were found" }, program, &[args, &[&dev]].concat(), fix as i32)
+}
+
+/// A folder only root can reach, with a partition mounted in it for a moment.
+fn mounted<R>(dev: &str, f: impl FnOnce(&str) -> Res<R>) -> Res<R> {
+    let dir = format!("/run/rustydisk-{}", std::process::id());
+    fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("Could not make {dir}: {e}"))?;
+    let r = tool("Could not open the partition", "mount", &[dev, &dir]).and_then(|_| {
+        let r = f(&dir);
+        tool("Could not close the partition", "umount", &[&dir]).and(r)
+    });
+    let _ = fs::remove_dir(&dir);
+    r
+}
+
+/// Grows the partition before its file system, and shrinks it after, so stopping halfway never cuts off files.
+pub fn resize(d: &Disk, p: &Partition, fs: &str, len: u64) -> Res<()> {
+    let dev = part_path(d.index, p.number);
+    let grow = len > p.span.len;
+    if grow { set_length(d, p, len)? } else { drop(lock(d, p.span)?) }
+    let fail = if grow { "The partition is larger now, but its file system is not" } else { "It could not be made smaller" };
+    match fs {
+        "ext4" => {
+            tool_or("The file system has problems. Repair it first", "e2fsck", &["-f", "-p", &dev], 1)?;
+            tool(fail, "resize2fs", &[&dev, &format!("{}K", len / 1024)])?;
+        }
+        "NTFS" => {
+            // The first looks for damage. After a resize NTFS asks for a check, which only the doubled --force accepts.
+            tool("The file system has problems. Repair it in Windows first", "ntfsresize", &["--info", "--force", &dev])?;
+            tool(fail, "ntfsresize", &["--force", "--force", "--size", &len.to_string(), &dev])?;
+        }
+        "btrfs" => {
+            mounted(&dev, |at| tool(fail, "btrfs", &["filesystem", "resize", &if grow { "max".into() } else { len.to_string() }, at]))?;
+        }
+        _ => return Err(format!("{fs} partitions cannot be resized here.")),
+    }
+    let _ = tool("udev", "udevadm", &["settle", "--timeout=10"]);
+    if grow { Ok(()) } else { set_length(d, p, len) }
 }
 
 pub fn format(index: u32, number: u32, fs: &str, label: &str) -> Res<()> {

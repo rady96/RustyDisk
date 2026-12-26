@@ -9,7 +9,7 @@ pub use system::{FORMATS, OS, can_make, name, part_path};
 use crate::{
     copy::{self, Progress, Res, as_bytes, buffer, say},
     layout::{MIB, Span},
-    ops::{BASIC, Op, find},
+    ops::{BASIC, Job, Op, find},
     recover::boot_sector,
     table::{self, Edit, Kind},
 };
@@ -84,12 +84,17 @@ pub fn lock(d: &Disk, _: Span) -> Res<Lock> {
 
 /// Runs one of the system's own tools and returns what it printed.
 pub(crate) fn tool(what: &str, program: &str, args: &[&str]) -> Res<String> {
+    tool_or(what, program, args, 0)
+}
+
+/// `ok` is the highest exit code that means success. Checkers use 1 for "found and repaired".
+pub(crate) fn tool_or(what: &str, program: &str, args: &[&str], ok: i32) -> Res<String> {
     let started = std::time::Instant::now();
     let out = Command::new(program).args(args).env("LC_ALL", "C").stdin(Stdio::null()).output().map_err(say(what))?;
     if cfg!(debug_assertions) && std::env::var_os("RUSTYDISK_TRACE").is_some() {
         eprintln!("[{:.1?}] {program} {}: {}", started.elapsed(), args.join(" "), out.status);
     }
-    if out.status.success() {
+    if out.status.code().is_some_and(|c| (0..=ok).contains(&c)) {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     let text = [out.stdout, out.stderr].concat();
@@ -203,7 +208,18 @@ fn format(d: &Disk, number: u32, span: Span, fs: &str, label: &str) -> Res<()> {
     if fs == "FAT32" && cfg!(target_os = "linux") { copy::format_fat32(d, span, label) } else { system::format(d.index, number, fs, label) }
 }
 
-pub(crate) fn run(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
+pub(crate) fn run(d: &Disk, op: &Op, progress: Progress) -> Res<String> {
+    let Op::Tool { at, job } = op else { return change(d, op, progress).map(|_| String::new()) };
+    let p = &d.parts[find(d, *at)?];
+    let fs = p.vol.as_ref().map_or("", |v| v.fs.as_str());
+    if cfg!(target_os = "linux") {
+        // The checkers want it unmounted.
+        drop(lock(d, p.span)?);
+    }
+    system::check(d.index, p.number, fs, *job == Job::Repair)
+}
+
+fn change(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
     let whole = Span { start: 0, len: d.size };
     let raw = || Raw::disk(d.index, true).map_err(say("Could not open the disk"));
     match op {
@@ -250,8 +266,27 @@ pub(crate) fn run(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
             wait_for(d.index, p.number)?;
             format(d, p.number, p.span, fs, label)
         }
-        Op::Resize { .. } | Op::Move { .. } | Op::Letter { .. } | Op::Active { .. } => Err(format!("This is not available on {OS} yet.")),
+        Op::Resize { at, len } => {
+            let p = &d.parts[find(d, *at)?];
+            let fs = p.vol.as_ref().map_or("", |v| v.fs.as_str());
+            system::resize(d, p, fs, *len)
+        }
+        Op::Active { at } => {
+            let _lock = lock(d, whole)?;
+            edit(&raw()?, d, Edit::Active(*at))
+        }
+        _ => Err(format!("This is not available on {OS} yet.")),
     }
+}
+
+/// Changes where a partition ends in the partition table. Its contents stay as they are.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_length(d: &Disk, p: &Partition, len: u64) -> Res<()> {
+    {
+        let _lock = lock(d, p.span)?;
+        edit(&Raw::disk(d.index, true).map_err(say("Could not open the disk"))?, d, Edit::Resize(p.span.start, len))?;
+    }
+    wait_for(d.index, p.number)
 }
 
 fn wait_for(index: u32, number: u32) -> Res<()> {

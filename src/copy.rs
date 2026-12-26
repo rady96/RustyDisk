@@ -98,15 +98,20 @@ fn check_target(from_end: u64, from_sector: u64, to: &Disk) -> Res<()> {
     Ok(())
 }
 
-pub fn clone_disk(from: &Disk, to: &Disk, progress: Progress) -> Res<()> {
-    let end = used_end(from);
+/// Whether `from` can be copied onto `to`.
+pub fn check_clone(from: &Disk, to: &Disk) -> Res<()> {
     if from.index == to.index {
         return Err("Pick two different disks.".into());
     }
     if from.system {
         return Err(format!("{OS} is running from this disk, so its files are changing."));
     }
-    check_target(end, from.sector, to)?;
+    check_target(used_end(from), from.sector, to)
+}
+
+pub fn clone_disk(from: &Disk, to: &Disk, progress: Progress) -> Res<()> {
+    check_clone(from, to)?;
+    let end = used_end(from);
     let _locks = (lock(from, whole(from))?, lock(to, whole(to))?);
     let src = Raw::disk(from.index, false).map_err(say("Could not open the source disk"))?;
     let dst = Raw::disk(to.index, true).map_err(say("Could not open the target disk"))?;

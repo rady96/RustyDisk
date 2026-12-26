@@ -7,7 +7,7 @@ use rustydisk::{
     disk::{self, Disk, FORMATS, OS, Style, can_make, name, snapshot},
     files, glass,
     layout::{MIB, Span, gaps, human},
-    ops::{Op, Queue, Step},
+    ops::{Job as Work, Op, Queue, RESIZABLE, Step, With},
     recover::{self, Deleted},
 };
 use std::{
@@ -67,7 +67,8 @@ enum Pick {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
-    New, Format, Delete, Wipe, SetUp, Erase, Clone, Backup, Restore, Iso,
+    New, Resize, Extend, Format, Check, Active, Delete, Wipe, SetUp, FormatDisk, Erase, Clone, Backup, Restore, Iso,
+    Refresh, Apply, Undo, UndoAll, Open, ShowFile, Copy,
     Speed, Surface, Lost, Undelete, BringBack, SaveFiles,
     Space, Large, Duplicates, Junk, Trash, Shred, MoveFolder,
 }
@@ -232,13 +233,6 @@ impl App {
         self.ask = Some(Ask { title: title.into(), note: note.into(), fields, ok: Some((ok, Box::new(then))), danger: false, fresh: true, browsing: None });
     }
 
-    /// Erasing a whole disk is confirmed on its own. Cancel has the focus, so Enter alone erases nothing.
-    fn confirm_disk(&mut self, d: &Disk, what: &str, then: impl FnOnce(&mut App) + 'static) {
-        let note = format!("{what}\n{}: {}, {}\nEverything on it will be lost for good.", name(d.index), d.model, human(d.size));
-        self.ask("Erase this disk?", note, vec![], "Confirm", |a, _| then(a));
-        self.ask.as_mut().unwrap().danger = true;
-    }
-
     fn pick_disk(&mut self, title: &str, note: &str, ok: impl Fn(&Disk) -> bool, then: impl FnOnce(&mut App, Disk) + 'static) {
         let disks: Vec<Disk> = self.disks.iter().filter(|d| ok(d)).cloned().collect();
         if disks.is_empty() {
@@ -286,8 +280,12 @@ impl App {
                 self.queue = queue;
                 self.pick = None;
                 self.status = if result.is_ok() { "All changes were made." } else { "Stopped. Finished changes were removed from the list." }.into();
-                if let Err(e) = result {
-                    self.error(e);
+                let notes = self.queue.notes.join("\n\n");
+                match result {
+                    Err(e) if notes.is_empty() => self.error(e),
+                    Err(e) => self.error(format!("{e}\n\n{notes}")),
+                    Ok(()) if !notes.is_empty() => self.message("Finished", notes),
+                    Ok(()) => {}
                 }
             }
             Err(e) => {
@@ -298,9 +296,9 @@ impl App {
     }
 
     fn apply(&mut self) {
-        let list = self.queue.steps.iter().map(Step::describe).collect::<Vec<_>>().join("\n");
-        let loses = self.queue.steps.iter().any(|s| !matches!(s.op, Op::Create { .. } | Op::Init(_)));
-        let note = format!("{list}{}\n\n{UNMOUNTS}", if loses { "\n\nThe files on what is erased, deleted or formatted will be lost for good." } else { "" });
+        let list = self.queue.list().join("\n");
+        let loses = self.queue.steps.iter().any(|s| s.op.loses_files());
+        let note = format!("{list}{}\n\n{UNMOUNTS}", if loses { "\n\nThe files on what is deleted, formatted, wiped or replaced will be lost for good." } else { "" });
         self.ask("Apply these changes?", note, vec![], "Confirm", |a, _| {
             let mut queue = a.queue.clone();
             a.start("Applying", false, move |m| {
@@ -315,7 +313,7 @@ impl App {
         let disks = self.queue.result(&self.disks);
         let get = |i: u32| disks.iter().find(|d| d.index == i).cloned();
         // Jobs that start at once would act on the real disk, not on the planned one.
-        let direct = matches!(what, Act::Clone | Act::Backup | Act::Restore | Act::Iso | Act::Lost | Act::Undelete);
+        let direct = matches!(what, Act::Backup | Act::Lost | Act::Undelete);
         if direct && !self.queue.steps.is_empty() {
             return self.error("Apply or undo the waiting changes first.");
         }
@@ -337,6 +335,58 @@ impl App {
                     a.add(Op::Format { at, fs: v[0].clone(), label: v[1].clone(), quick: true }, i);
                 });
             }
+            (Act::Resize, Some(Pick::Part(i, at))) => {
+                let Some(d) = get(i) else { return };
+                let Some(p) = d.parts.iter().find(|p| p.span.start == at) else { return };
+                let (now, most) = (p.span.len, p.span.len + d.room_after(p));
+                self.ask("Resize", format!("Now {} MB. Up to {} MB. Your files are kept.\nBack up anything important first.", now / MIB, most / MIB), vec![Field::Text("New size in MB", (now / MIB).to_string())], "Add", move |a, v| match mb(&v[0]) {
+                    // Keep the odd bytes some partitions end with, so the change itself is whole megabytes.
+                    Some(want) => a.add(Op::Resize { at, len: want + now % MIB }, i),
+                    None => a.error(whole_number),
+                });
+            }
+            (Act::Extend, Some(Pick::Part(i, at))) => {
+                if let Some(len) = get(i).and_then(|d| d.parts.iter().find(|p| p.span.start == at).map(|p| p.span.len + d.room_after(p))) {
+                    self.add(Op::Resize { at, len }, i);
+                }
+            }
+            (Act::Check, Some(Pick::Part(i, at))) => {
+                self.ask("Check for errors", "Repairing changes the file system, so back up first if you can.", vec![Field::Choice("Mode", vec!["Only look".into(), "Look and repair".into()], 0)], "Add", move |a, v| {
+                    a.add(Op::Tool { at, job: if v[0] == "Only look" { Work::Check } else { Work::Repair } }, i);
+                });
+            }
+            (Act::Active, Some(Pick::Part(i, at))) => self.add(Op::Active { at }, i),
+            (Act::FormatDisk, Some(Pick::Disk(i))) => {
+                self.ask("Format disk", "Erases the whole disk and makes one partition of full size.\nNothing happens until you press Apply.", vec![
+                    Field::Choice("File system", systems(), 0), Field::Text("Name", String::new()), Field::Choice("Layout", vec!["GPT, for any recent computer".into(), "MBR, for old computers and devices".into()], 0),
+                ], "Add", move |a, v| {
+                    let style = if v[2].starts_with("MBR") { Style::Mbr } else { Style::Gpt };
+                    a.add(Op::FormatDisk { style, fs: v[0].clone(), label: v[1].clone(), letter: None }, i);
+                });
+            }
+            (Act::Refresh, _) => self.refresh(),
+            (Act::Apply, _) => self.apply(),
+            (Act::Undo, _) => {
+                self.queue.steps.pop();
+                self.status.clear();
+                self.pick = None;
+            }
+            (Act::UndoAll, _) => {
+                self.queue = Queue::default();
+                self.status.clear();
+                self.pick = None;
+            }
+            (Act::Open, Some(Pick::Part(i, at))) => {
+                if let Some(m) = get(i).and_then(|d| d.parts.iter().find(|p| p.span.start == at).and_then(|p| p.vol.as_ref().and_then(|v| v.mounts.first().cloned()))) {
+                    self.open(&m);
+                }
+            }
+            (Act::ShowFile, _) => {
+                if let Some(Data::File(p)) = self.rows.iter().find(|r| r.on).map(|r| &r.data) && let Some(folder) = p.parent() {
+                    self.open(&folder.display().to_string());
+                }
+            }
+            (Act::Copy, _) => self.ctx.copy_text(self.rows.iter().filter(|r| r.on).map(|r| r.text.trim()).collect::<Vec<_>>().join("\n")),
             (Act::Delete, Some(Pick::Part(i, at))) => self.add(Op::Delete { at }, i),
             (Act::Wipe, Some(Pick::Part(i, at))) => self.add(Op::Wipe { at: Some(at) }, i),
             (Act::Wipe, Some(Pick::Disk(i))) => self.add(Op::Wipe { at: None }, i),
@@ -349,9 +399,7 @@ impl App {
             (Act::Clone, Some(Pick::Disk(i))) => {
                 let Some(from) = get(i) else { return };
                 self.pick_disk("Clone", "Pick the disk to copy onto. Everything on it will be replaced.", |d| d.index != i && !d.system, move |a, to| {
-                    a.confirm_disk(&to.clone(), "It will become a copy of the other disk.", move |a| {
-                        a.text_job("Cloning", move |m| copy::clone_disk(&from, &to, &mut |d, t| m.tick(d, t)).map(|_| "The disk was cloned.".into()));
-                    });
+                    a.add(Op::Replace(With::Clone(Box::new(from))), to.index);
                 });
             }
             (Act::Backup, Some(Pick::Disk(i))) => {
@@ -380,12 +428,7 @@ impl App {
                     if disk::disks_of(&path).contains(&d.index) {
                         return a.error("That file is on the disk you are about to replace.");
                     }
-                    a.confirm_disk(&d.clone(), "The file's contents will replace it.", move |a| {
-                        a.text_job(if iso { "Writing" } else { "Restoring" }, move |m| {
-                            let tick = &mut |d, t| m.tick(d, t);
-                            if iso { copy::write_iso(&path, &d, tick) } else { copy::restore_image(&path, &d, tick) }.map(|_| "The disk is ready.".into())
-                        });
-                    });
+                    a.add(Op::Replace(if iso { With::Iso(path) } else { With::Image(path) }), i);
                 });
             }
 
@@ -498,7 +541,7 @@ impl App {
                 });
             }
             (Act::Shred, _) => {
-                self.ask("Shred a file", "Overwrites the file, then deletes it. It cannot be brought back.\nSSDs can keep old copies. To clean one fully, overwrite the whole disk.", vec![Field::File("File", home().display().to_string() + "/", Browse::Open)], "Confirm", |a, v| {
+                self.ask("Shred a file", "Overwrites the file, then deletes it. It cannot be brought back.\nSSDs can keep old copies. To clean one fully, wipe the whole disk.", vec![Field::File("File", home().display().to_string() + "/", Browse::Open)], "Confirm", |a, v| {
                     let path = PathBuf::from(&v[0]);
                     if !path.is_file() || path.is_symlink() {
                         return a.error("That file does not exist, or it is only a link.");
@@ -599,7 +642,7 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
             }
             v.extend([
                 ("Clone to another disk", icon::COPY, Act::Clone), ("Back up to a file", icon::FLOPPY_DISK, Act::Backup), ("Restore from a file", icon::CLOCK_COUNTER_CLOCKWISE, Act::Restore),
-                ("Write ISO", icon::DISC, Act::Iso), ("Erase", icon::ERASER, Act::Erase), ("Overwrite with zeros", icon::BROOM, Act::Wipe),
+                ("Write ISO", icon::DISC, Act::Iso), ("Format disk", icon::BROOM, Act::FormatDisk), ("Erase", icon::TRASH, Act::Erase), ("Wipe zero", icon::ERASER, Act::Wipe),
             ]);
             (format!("{}  {}", name(i), d.model), v)
         }
@@ -615,7 +658,22 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
             if d.style == Style::Raw {
                 return (format!("{title}\nThis fills the disk without a partition table. Pick the disk itself to erase it."), vec![]);
             }
-            (title, vec![("Format", icon::BROOM, Act::Format), ("Delete", icon::TRASH, Act::Delete), ("Overwrite with zeros", icon::ERASER, Act::Wipe)])
+            let mut v = vec![];
+            if RESIZABLE.contains(&fs) {
+                v.push(("Resize", icon::ARROWS_HORIZONTAL, Act::Resize));
+                if d.room_after(p) > 0 {
+                    v.push(("Extend", icon::ARROW_LINE_RIGHT, Act::Extend));
+                }
+            }
+            v.push(("Format", icon::BROOM, Act::Format));
+            if !fs.is_empty() {
+                v.push(("Check for errors", icon::FIRST_AID, Act::Check));
+            }
+            if d.style == Style::Mbr {
+                v.push(("Mark active", icon::FLAG, Act::Active));
+            }
+            v.extend([("Delete", icon::TRASH, Act::Delete), ("Wipe zero", icon::ERASER, Act::Wipe)]);
+            (title, v)
         }
         Some(Pick::Gap(i, s)) => {
             let title = format!("Unallocated, {}", human(s.len));
@@ -623,6 +681,31 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
         }
         None => nothing,
     }
+}
+
+type Choice = (&'static str, &'static str, Act);
+const WAITING: [Choice; 3] = [("Apply", icon::CHECK, Act::Apply), ("Undo last", icon::ARROW_COUNTER_CLOCKWISE, Act::Undo), ("Undo all", icon::X, Act::UndoAll)];
+
+fn dangerous(act: Act) -> bool {
+    matches!(act, Act::Erase | Act::Wipe | Act::Delete | Act::FormatDisk)
+}
+
+/// A right-click menu on `r`. Returns what was picked.
+fn menu(r: &egui::Response, items: &[Choice]) -> Option<Act> {
+    let mut picked = None;
+    if !items.is_empty() {
+        r.context_menu(|ui| {
+            let t = theme(ui);
+            for (label, glyph, act) in items {
+                let ink = if dangerous(*act) { t.danger } else { t.text };
+                if ui.add(egui::Button::new(RichText::new(format!("{glyph}  {label}")).color(ink)).min_size(vec2(180.0, 30.0))).clicked() {
+                    picked = Some(*act);
+                    ui.close();
+                }
+            }
+        });
+    }
+    picked
 }
 
 type Tool = (&'static str, &'static str, &'static str, Act);
@@ -690,7 +773,31 @@ impl App {
         ui.add_space(8.0);
     }
 
-    fn disk_row(&mut self, ui: &mut Ui, d: &Disk) {
+    /// Right clicking something selects it and offers everything that can be done with it.
+    fn pick_menu(&mut self, r: &egui::Response, pick: Pick, disks: &[Disk]) {
+        if r.secondary_clicked() {
+            self.pick = Some(pick);
+        }
+        let mut items = vec![];
+        if let Pick::Part(i, at) = pick && disks.iter().any(|d| d.index == i && d.parts.iter().any(|p| p.span.start == at && p.vol.as_ref().is_some_and(|v| !v.mounts.is_empty()))) {
+            items.push(("Open", icon::FOLDER_OPEN, Act::Open));
+        }
+        items.extend(actions_for(Some(pick), disks).1);
+        items.push(("Refresh", icon::ARROWS_CLOCKWISE, Act::Refresh));
+        if let Some(act) = menu(r, &items) {
+            self.pick = Some(pick);
+            self.act(act);
+        }
+    }
+
+    /// Opens a folder in the file manager, as the person using the app.
+    fn open(&mut self, folder: &str) {
+        if disk::user_command(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(folder).spawn().is_err() {
+            self.error(format!("Could not open {folder}"));
+        }
+    }
+
+    fn disk_row(&mut self, ui: &mut Ui, d: &Disk, disks: &[Disk]) {
         const TALL: f32 = 88.0;
         let t = theme(ui);
         let toggle = |now: &mut Option<Pick>, p: Pick| *now = if *now == Some(p) { None } else { Some(p) };
@@ -707,6 +814,7 @@ impl App {
             if clicked.clicked() {
                 toggle(&mut self.pick, pick);
             }
+            self.pick_menu(&clicked, pick, disks);
             // Partitions and free space, in disk order. A lone 1 MB remainder is only alignment slack.
             let mut items: Vec<(Span, bool)> = d.parts.iter().map(|p| (p.span, true)).collect();
             if !(d.style == Style::Raw && !d.parts.is_empty()) {
@@ -730,9 +838,11 @@ impl App {
                     let full = v.total.saturating_sub(v.free) as f32 / v.total as f32;
                     ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * full, 4.0)), 2, t.used);
                 }
-                if clicked.on_hover_text(format!("{title}\n{size}\n{free}").trim_end()).clicked() {
+                let clicked = clicked.on_hover_text(format!("{title}\n{size}\n{free}").trim_end());
+                if clicked.clicked() {
                     toggle(&mut self.pick, pick);
                 }
+                self.pick_menu(&clicked, pick, disks);
             }
         });
         ui.add_space(4.0);
@@ -742,7 +852,7 @@ impl App {
         let t = theme(ui);
         let disks = self.queue.result(&self.disks);
         for d in &disks {
-            self.disk_row(ui, d);
+            self.disk_row(ui, d, &disks);
         }
         if disks.is_empty() && self.job.is_none() {
             ui.label(RichText::new("No disks were found.").color(t.muted));
@@ -753,12 +863,21 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             for (label, glyph, act) in items {
-                let ink = if matches!(act, Act::Erase | Act::Wipe | Act::Delete) { t.danger } else { t.text };
+                let ink = if dangerous(act) { t.danger } else { t.text };
                 if button(ui, glyph, label, t.raised, ink) {
                     self.act(act);
                 }
             }
         });
+        // The empty space below.
+        let rest = ui.allocate_response(ui.available_size().max(vec2(0.0, 24.0)), Sense::click());
+        let mut items = vec![("Refresh", icon::ARROWS_CLOCKWISE, Act::Refresh)];
+        if !self.queue.steps.is_empty() {
+            items.extend(WAITING);
+        }
+        if let Some(act) = menu(&rest, &items) {
+            self.act(act);
+        }
     }
 
     fn tools_page(&mut self, ui: &mut Ui) {
@@ -810,14 +929,29 @@ impl App {
             });
             ui.add_space(4.0);
         }
+        let mut chosen = None;
         egui::Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.line)).corner_radius(8).inner_margin(8).show(ui, |ui| {
             egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, 22.0, self.rows.len(), |ui, range| {
-                for r in &mut self.rows[range] {
+                for n in range {
+                    let r = &mut self.rows[n];
                     let text = RichText::new(&r.text).color(t.text);
-                    if matches!(r.data, Data::None) { ui.label(text); } else { ui.checkbox(&mut r.on, text); }
+                    let (line, items): (_, &[Choice]) = match r.data {
+                        Data::None => (ui.label(text), &[("Copy text", icon::COPY, Act::Copy)]),
+                        Data::File(_) => (ui.checkbox(&mut r.on, text), &[("Show in folder", icon::FOLDER_OPEN, Act::ShowFile), ("Copy text", icon::COPY, Act::Copy), ("Move selected to Trash", icon::TRASH, Act::Trash)]),
+                        Data::Deleted(..) => (ui.checkbox(&mut r.on, text), &[("Save selected files", icon::FLOPPY_DISK, Act::SaveFiles), ("Copy text", icon::COPY, Act::Copy)]),
+                        Data::Lost(..) => (ui.checkbox(&mut r.on, text), &[("Bring back selected partition", icon::ARROW_COUNTER_CLOCKWISE, Act::BringBack)]),
+                    };
+                    // Right clicking outside the selection moves it, as in a file manager.
+                    if line.secondary_clicked() && !self.rows[n].on {
+                        self.rows.iter_mut().enumerate().for_each(|(k, r)| r.on = k == n);
+                    }
+                    chosen = chosen.or(menu(&line, items));
                 }
             });
         });
+        if let Some(act) = chosen {
+            self.act(act);
+        }
     }
 
     fn footer(&mut self, ui: &mut Ui) {
@@ -854,14 +988,17 @@ impl App {
                     self.apply();
                 }
                 if button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Undo last", t.raised, t.text) {
-                    self.queue.steps.pop();
-                    self.status.clear();
-                    self.pick = None;
+                    self.act(Act::Undo);
                 }
             });
         });
-        for s in self.queue.steps.iter().rev().take(4).rev() {
-            ui.label(RichText::new(s.describe()).color(t.muted));
+        let all = self.queue.list();
+        let mut chosen = None;
+        for s in &all[all.len().saturating_sub(4)..] {
+            chosen = chosen.or(menu(&ui.add(egui::Label::new(RichText::new(s).color(t.muted)).sense(Sense::click())), &WAITING));
+        }
+        if let Some(act) = chosen {
+            self.act(act);
         }
     }
 
@@ -880,7 +1017,8 @@ impl App {
             ui.set_width(440.0);
             ui.label(RichText::new(&ask.title).size(19.0).color(t.text));
             ui.add_space(4.0);
-            ui.label(RichText::new(&ask.note).color(t.muted));
+            // What a checker prints can be long.
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| ui.label(RichText::new(&ask.note).color(t.muted)));
             ui.add_space(10.0);
             for (n, f) in ask.fields.iter_mut().enumerate() {
                 match f {

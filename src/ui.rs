@@ -11,7 +11,7 @@ use rustydisk::{
     glass::HEIGHT,
     layout::{MIB, Span, gaps, human},
     apply::{guard, unfinished},
-    ops::{Op, Queue, Step},
+    ops::{Job, With, Op, Queue, Step},
     recover::{self, Deleted},
     rescue,
     tools, vdisk,
@@ -46,12 +46,12 @@ enum Pick {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
-    None, Page(usize), Coffee, Refresh, Select(Pick), Scroll(i32), Undo, Apply, Cancel,
-    New, Resize, Split, Move, Format, Letter, Delete, Wipe, Active, Check, ToNtfs,
-    SetUp, Erase, Clone, Backup, Restore, Iso, ToGpt, NewVirtual, Attach, Detach,
+    None, Page(usize), Coffee, Refresh, Select(Pick), Scroll(i32), Undo, UndoAll, Waiting, Apply, Cancel,
+    New, Resize, Extend, Split, Move, Format, Letter, Delete, Wipe, Active, Check, ToNtfs, Open,
+    SetUp, FormatDisk, Erase, Clone, Backup, Restore, Iso, ToGpt, NewVirtual, Attach, Detach,
     Health, Speed, Surface, Optimize, Weekly, BitStatus, BitOn, BitOff,
     Lost, Undelete, BringBack, SaveFiles,
-    Space, Large, Duplicates, Junk, Recycle, Shred, MoveFolder,
+    Space, Large, Duplicates, Junk, Recycle, Shred, MoveFolder, OpenFile, ShowFile,
     RepairBoot, BootEntries, MakeRescue,
 }
 
@@ -61,17 +61,20 @@ fn icon(act: Act) -> u16 {
         Act::Page(0) | Act::Select(Pick::Disk(_)) => 0xEDA2,
         Act::Page(1) | Act::Health => 0xE95E,
         Act::Page(2) => 0xE81C,
-        Act::Page(3) | Act::Junk | Act::Format => 0xEA99,
+        Act::Page(3) | Act::Junk | Act::Format | Act::FormatDisk => 0xEA99,
         Act::Page(_) => 0xE7E8,
         Act::Coffee => 0xEC32,
         Act::Refresh => 0xE72C,
         Act::Scroll(-1) => 0xE70E,
         Act::Scroll(_) => 0xE70D,
-        Act::Undo | Act::BringBack => 0xE7A7,
+        Act::Undo | Act::UndoAll | Act::BringBack => 0xE7A7,
         Act::Apply => 0xE73E,
         Act::Cancel => 0xE711,
         Act::New | Act::NewVirtual | Act::SetUp => 0xE710,
         Act::Resize => 0xE740,
+        Act::Extend => 0xE8AA,
+        Act::Open | Act::ShowFile => 0xE8B7,
+        Act::OpenFile => 0xE8A7,
         Act::Split | Act::Shred => 0xE8C6,
         Act::Move | Act::ToNtfs | Act::ToGpt => 0xE8AB,
         Act::Letter => 0xE8D2,
@@ -100,7 +103,7 @@ fn icon(act: Act) -> u16 {
         Act::RepairBoot => 0xE90F,
         Act::BootEntries => 0xE8FD,
         Act::MakeRescue => 0xE88E,
-        Act::None | Act::Select(_) => 0,
+        Act::None | Act::Waiting | Act::Select(_) => 0,
     }
 }
 
@@ -210,6 +213,7 @@ fn finished(result: Result<Out, String>) {
             refresh();
         }
         Ok(Out::Applied(queue, result, off)) => {
+            let notes = queue.notes.join("\n\n");
             with(|a| {
                 a.queue = queue;
                 a.pick = None;
@@ -224,6 +228,9 @@ fn finished(result: Result<Out, String>) {
                 }
                 Ok(()) => {}
                 Err(e) => message(hwnd, &e, true),
+            }
+            if !notes.is_empty() {
+                message(hwnd, &notes, false);
             }
         }
         Err(e) => {
@@ -325,7 +332,7 @@ fn view(a: &App, width: i32, height: i32) -> (Vec<Spec>, Option<[i32; 4]>) {
                 x = pad;
                 y += px(42);
             }
-            let look = if matches!(act, Act::Erase | Act::Wipe | Act::Delete | Act::Shred) { Look::Danger } else { Look::Button };
+            let look = if matches!(act, Act::Erase | Act::Wipe | Act::Delete | Act::Shred | Act::FormatDisk) { Look::Danger } else { Look::Button };
             add(out, look, name, *act, [x, y, w, px(34)], !busy);
             x += w + px(8);
         }
@@ -381,9 +388,10 @@ fn view(a: &App, width: i32, height: i32) -> (Vec<Spec>, Option<[i32; 4]>) {
         flow(&mut out, y + px(40), &items);
         if !steps.is_empty() {
             let y = bottom - pending;
-            add(&mut out, Look::Title, &format!("Waiting for Apply ({})", steps.len()), Act::None, [pad, y, px(300), px(34)], true);
-            let shown = steps.iter().rev().take(4).rev().map(Step::describe).collect::<Vec<_>>().join("\n");
-            add(&mut out, Look::Text, &shown, Act::None, [pad, y + px(38), right - pad, steps.len().min(4) as i32 * px(20)], true);
+            add(&mut out, Look::Title, &format!("Waiting for Apply ({})", steps.len()), Act::Waiting, [pad, y, px(300), px(34)], true);
+            let all = a.queue.list();
+            let shown = all[all.len().saturating_sub(4)..].join("\n");
+            add(&mut out, Look::Text, &shown, Act::Waiting, [pad, y + px(38), right - pad, steps.len().min(4) as i32 * px(20)], true);
             let w = px(124);
             add(&mut out, Look::Button, "Undo last", Act::Undo, [right - 2 * w - px(8), y, w, px(34)], !busy);
             add(&mut out, Look::Primary, "Apply", Act::Apply, [right - w, y, w, px(34)], !busy);
@@ -483,7 +491,7 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
                     v.push(("Convert to GPT", Act::ToGpt));
                 }
             } else {
-                v.extend([("Clone to another disk", Act::Clone), ("Back up to a file", Act::Backup), ("Restore from a file", Act::Restore), ("Write ISO", Act::Iso), ("Erase", Act::Erase), ("Overwrite with zeros", Act::Wipe)]);
+                v.extend([("Clone to another disk", Act::Clone), ("Back up to a file", Act::Backup), ("Restore from a file", Act::Restore), ("Write ISO", Act::Iso), ("Format disk", Act::FormatDisk), ("Erase", Act::Erase), ("Wipe zero", Act::Wipe)]);
             }
             (format!("Disk {i}  {}", d.model), v)
         }
@@ -494,7 +502,11 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
             // Leave out what would be refused anyway because Windows is running from here.
             let free = guard(d, p).is_ok();
             if fs == "NTFS" {
-                v.extend([("Resize", Act::Resize), ("Split", Act::Split)]);
+                v.push(("Resize", Act::Resize));
+                if d.room_after(p) > 0 {
+                    v.push(("Extend", Act::Extend));
+                }
+                v.push(("Split", Act::Split));
             }
             if free && !d.system {
                 v.push(("Move", Act::Move));
@@ -502,7 +514,9 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
             if free {
                 v.extend([("Format", Act::Format), ("Change letter", Act::Letter)]);
             }
-            v.push(("Check for errors", Act::Check));
+            if !fs.is_empty() {
+                v.push(("Check for errors", Act::Check));
+            }
             if fs.starts_with("FAT") {
                 v.push(("Convert to NTFS", Act::ToNtfs));
             }
@@ -513,7 +527,7 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
                 v.push(("Delete", Act::Delete));
             }
             if free && !d.system {
-                v.push(("Overwrite with zeros", Act::Wipe));
+                v.push(("Wipe zero", Act::Wipe));
             }
             let space = p.vol.as_ref().filter(|v| v.total > 0).map(|v| format!(", {} used, {} free", human(v.total - v.free), human(v.free))).unwrap_or_default();
             (format!("{}   {} {fs}{space}", part_name(d, at), human(p.span.len)), v)
@@ -621,12 +635,35 @@ fn pick_disk(title: &str, note: &str, ok: impl Fn(&Disk) -> bool) -> Option<Disk
     names.iter().position(|n| *n == a[0]).map(|i| disks[i].clone())
 }
 
-fn pick_letter(title: &str, note: &str) -> Option<char> {
-    let (hwnd, names) = with(|a| {
-        let v: Vec<String> = a.disks.iter().flat_map(|d| d.parts.iter().map(|p| part_name(d, p.span.start))).filter(|n| n.as_bytes().get(1) == Some(&b':')).collect();
-        (a.hwnd, v)
+/// Lets the user choose a drive with a letter: its disk and where it starts.
+fn pick_part(title: &str, note: &str) -> Option<(u32, u64)> {
+    let (hwnd, disks) = with(|a| (a.hwnd, a.queue.result(&a.disks)));
+    let all: Vec<(String, u32, u64)> = disks.iter().flat_map(|d| d.parts.iter().map(|p| (part_name(d, p.span.start), d.index, p.span.start))).filter(|n| n.0.as_bytes().get(1) == Some(&b':')).collect();
+    if all.is_empty() {
+        message(hwnd, "No drive has a letter.", true);
+        return None;
+    }
+    let a = ask(hwnd, title, note, &[Field::Choice("Drive", all.iter().map(|n| n.0.clone()).collect(), 0)], "Add", false)?;
+    all.into_iter().find(|n| n.0 == a[0]).map(|n| (n.1, n.2))
+}
+
+/// Adds a job for one of the system's own tools, and shows where it waits.
+fn queue_tool(job: Job, chosen: Option<(u32, u64)>) {
+    if let Some((i, at)) = chosen {
+        if queue(Op::Tool { at, job }, i) {
+            to_disks();
+        }
+    }
+}
+
+/// Shows the disks and the waiting list, keeping what the status line says.
+fn to_disks() {
+    with(|a| {
+        a.page = 0;
+        a.rows.clear();
     });
-    ask(hwnd, title, note, &[Field::Choice("Drive", names, 0)], "Continue", false)?[0].chars().next()
+    fill_list();
+    render();
 }
 
 /// Erasing a whole disk is confirmed on its own. Cancel has the focus, so Enter alone erases nothing.
@@ -639,17 +676,14 @@ fn act(what: Act) {
     let (hwnd, pick, disks, waiting) = with(|a| (a.hwnd, a.pick, a.queue.result(&a.disks), !a.queue.steps.is_empty()));
     let disk = |i: u32| disks.iter().find(|d| d.index == i).cloned();
     // Jobs that start at once would act on the real disk, not on the planned one.
-    let direct = matches!(what, Act::Clone | Act::Backup | Act::Restore | Act::Iso | Act::ToGpt | Act::Check | Act::ToNtfs | Act::Lost | Act::BringBack | Act::Undelete | Act::MakeRescue | Act::RepairBoot);
-    if direct && waiting && what != Act::BringBack {
+    let direct = matches!(what, Act::Backup | Act::Lost | Act::Undelete);
+    if direct && waiting {
         return message(hwnd, "Apply or undo the waiting changes first.", true);
     }
     match (what, pick) {
         (Act::None, _) => {}
         (Act::Coffee, _) => {
-            // Through Explorer, so the browser does not get this program's administrator rights.
-            if std::process::Command::new(tools::windows_dir().join("explorer.exe")).arg(COFFEE).spawn().is_err() {
-                message(hwnd, &format!("Could not open your browser. The address is {COFFEE}"), true);
-            }
+            explorer(hwnd, COFFEE.as_ref(), false);
         }
         (Act::Page(p), _) => {
             with(|a| {
@@ -677,6 +711,14 @@ fn act(what: Act) {
             });
             render();
         }
+        (Act::UndoAll, _) => {
+            with(|a| {
+                a.queue = Queue::default();
+                a.status.clear();
+                a.pick = None;
+            });
+            render();
+        }
         (Act::Cancel, _) => CANCEL.store(true, Relaxed),
         (Act::Apply, _) => apply(hwnd),
 
@@ -696,13 +738,18 @@ fn act(what: Act) {
         (Act::Resize, Some(Pick::Part(i, at))) => {
             let Some(d) = disk(i) else { return };
             let Some(p) = d.parts.iter().find(|p| p.span.start == at) else { return };
-            let after = gaps(d.usable, &d.spans()).into_iter().find(|g| g.start.abs_diff(p.span.end()) < MIB).map_or(0, |g| g.len);
+            let after = d.room_after(p);
             let used = p.vol.as_ref().map_or(0, |v| v.total - v.free);
             let note = format!("Now {} MB. Between {} and {} MB.\nTo use free space elsewhere, move the partition next to it first.", p.span.len / MIB, used.div_ceil(MIB), (p.span.len + after) / MIB);
             let Some(a) = ask(hwnd, "Resize", &note, &[Field::Text("New size in MB", (p.span.len / MIB).to_string())], "Add", false) else { return };
             let Some(want) = mb(&a[0]) else { return message(hwnd, "Type the size as a whole number.", true) };
             // Keep the odd bytes some partitions end with, so the change itself is whole megabytes.
             queue(Op::Resize { at, len: want + p.span.len % MIB }, i);
+        }
+        (Act::Extend, Some(Pick::Part(i, at))) => {
+            let Some(d) = disk(i) else { return };
+            let Some(p) = d.parts.iter().find(|p| p.span.start == at) else { return };
+            queue(Op::Resize { at, len: p.span.len + d.room_after(p) }, i);
         }
         (Act::Split, Some(Pick::Part(i, at))) => {
             let Some(len) = disk(i).and_then(|d| d.parts.iter().find(|p| p.span.start == at).map(|p| p.span.len)) else { return };
@@ -756,32 +803,34 @@ fn act(what: Act) {
         }
         (Act::Wipe, Some(Pick::Part(i, at))) => { queue(Op::Wipe { at: Some(at) }, i); }
         (Act::Wipe, Some(Pick::Disk(i))) => { queue(Op::Wipe { at: None }, i); }
+        (Act::FormatDisk, Some(Pick::Disk(i))) => {
+            let letters = free_letters(&disks);
+            let first = 1.min(letters.len() - 1);
+            let Some(a) = ask(hwnd, "Format disk", "Erases the whole disk and makes one partition of full size.\nNothing happens until you press Apply.", &[
+                Field::Choice("File system", systems(), 0), Field::Text("Name", String::new()), Field::Choice("Letter", letters, first), Field::Choice("Layout", vec!["GPT, for any recent PC".into(), "MBR, for old PCs and devices".into()], 0),
+            ], "Add", false) else { return };
+            let style = if a[3].starts_with("MBR") { Style::Mbr } else { Style::Gpt };
+            queue(Op::FormatDisk { style, fs: a[0].clone(), label: a[1].clone(), letter: letter_of(&a[2]) }, i);
+        }
         (Act::Erase, Some(Pick::Disk(i))) => { queue(Op::Erase, i); }
         (Act::Active, Some(Pick::Part(i, at))) => { queue(Op::Active { at }, i); }
         (Act::SetUp, Some(Pick::Disk(i))) => {
             let Some(a) = ask(hwnd, "Set up disk", "GPT suits every PC from the last ten years.\nMBR is for old PCs and devices, up to 2 TB.", &[Field::Choice("Layout", vec!["GPT".into(), "MBR".into()], 0)], "Add", false) else { return };
             queue(Op::Init(if a[0] == "MBR" { Style::Mbr } else { Style::Gpt }), i);
         }
-        (Act::Check | Act::ToNtfs, Some(Pick::Part(i, at))) => {
-            let Some(d) = disk(i) else { return };
-            let name = part_name(&d, at);
-            let Some(c) = name.chars().next().filter(|_| name.as_bytes().get(1) == Some(&b':')) else { return message(hwnd, "Give this partition a letter first.", true) };
-            if what == Act::ToNtfs {
-                let label = d.parts.iter().find(|p| p.span.start == at).and_then(|p| p.vol.as_ref()).map(|v| v.label.clone()).unwrap_or_default();
-                if ask(hwnd, "Convert to NTFS", "Your files are kept, but this cannot be undone.\nBack up anything important first.", &[], "Convert", false).is_some() {
-                    text_job("Converting to NTFS", move || tools::to_ntfs(c, &label));
-                }
-            } else if let Some(a) = ask(hwnd, "Check for errors", "Repairing needs the drive to be free, so close its files first.", &[Field::Choice("Mode", vec!["Only look".into(), "Look and repair".into()], 0)], "Check", false) {
-                let fix = a[0] != "Only look";
-                text_job("Checking the drive", move || tools::check(c, fix));
+        (Act::Check, Some(Pick::Part(i, at))) => {
+            let Some(a) = ask(hwnd, "Check for errors", "Repairing needs the drive to be free, so close its files first.", &[Field::Choice("Mode", vec!["Only look".into(), "Look and repair".into()], 0)], "Add", false) else { return };
+            queue(Op::Tool { at, job: if a[0] == "Only look" { Job::Check } else { Job::Repair } }, i);
+        }
+        (Act::ToNtfs, Some(Pick::Part(i, at))) => {
+            if ask(hwnd, "Convert to NTFS", "Your files are kept, but this cannot be undone.\nBack up anything important first.", &[], "Add", false).is_some() {
+                queue(Op::Tool { at, job: Job::ToNtfs }, i);
             }
         }
         (Act::Clone, Some(Pick::Disk(i))) => {
             let Some(from) = disk(i) else { return };
             let Some(to) = pick_disk("Clone", "Pick the disk to copy onto. Everything on it will be replaced.", |d| d.index != i && !d.system) else { return };
-            if confirm_disk(hwnd, &to, "It will become a copy of the other disk.") {
-                text_job("Cloning", move || copy::clone_disk(&from, &to, &mut progress).map(|_| "The disk was cloned.".into()));
-            }
+            queue(Op::Replace(With::Clone(Box::new(from))), to.index);
         }
         (Act::Backup, Some(Pick::Disk(i))) => {
             let Some(d) = disk(i) else { return };
@@ -792,22 +841,16 @@ fn act(what: Act) {
             text_job("Backing up", move || copy::save_image(&d, &path, &mut progress).map(|_| "The backup was saved.".into()));
         }
         (Act::Restore | Act::Iso, Some(Pick::Disk(i))) => {
-            let Some(d) = disk(i) else { return };
             let iso = what == Act::Iso;
             let Some(path) = dialog::pick_file(hwnd, if iso { ("Disc image", "*.iso;*.img") } else { ("RustyDisk image", "*.rdimg") }, None) else { return };
             if with(|a| on_disk(a, &path, i)) {
                 return message(hwnd, "That file is on the disk you are about to replace.", true);
             }
-            if confirm_disk(hwnd, &d, "The file's contents will replace it.") {
-                text_job(if iso { "Writing" } else { "Restoring" }, move || {
-                    if iso { copy::write_iso(&path, &d, &mut progress) } else { copy::restore_image(&path, &d, &mut progress) }.map(|_| "The disk is ready.".into())
-                });
-            }
+            queue(Op::Replace(if iso { With::Iso(path) } else { With::Image(path) }), i);
         }
         (Act::ToGpt, Some(Pick::Disk(i))) => {
-            let Some(d) = disk(i) else { return };
-            if ask(hwnd, "Convert to GPT", "Your files are kept. Back up first.\nAfterwards, switch this PC from Legacy or CSM to UEFI in its\nfirmware settings, or Windows will not start.", &[], "Convert", true).is_some() {
-                text_job("Converting", move || tools::convert_windows_disk(&d));
+            if ask(hwnd, "Convert to GPT", "Your files are kept. Back up first.\nAfterwards, switch this PC from Legacy or CSM to UEFI in its\nfirmware settings, or Windows will not start.", &[], "Add", true).is_some() {
+                queue(Op::ToGpt, i);
             }
         }
         (Act::NewVirtual, _) => {
@@ -833,27 +876,15 @@ fn act(what: Act) {
                 Out::Rows(status, bad.iter().map(|b| (format!("Unreadable near {}", human(b.start)), Data::None)).collect())
             }));
         }
-        (Act::Optimize, _) => {
-            if let Some(c) = pick_letter("Optimize a drive", "Hard disks are defragmented and SSDs are trimmed.") {
-                text_job("Optimizing", move || tools::optimize(c));
-            }
-        }
+        (Act::Optimize, _) => queue_tool(Job::Optimize, pick_part("Optimize a drive", "Hard disks are defragmented and SSDs are trimmed.")),
         (Act::Weekly, _) => {
             if let Some(a) = ask(hwnd, "Weekly optimizing", "Optimizes every drive on Sundays at 3:00.", &[Field::Choice("Schedule", vec!["On".into(), "Off".into()], 0)], "Save", false) {
                 text_job("Saving the schedule", move || tools::schedule_optimize(a[0] == "On"));
             }
         }
         (Act::BitStatus, _) => text_job("Reading BitLocker", tools::bitlocker_status),
-        (Act::BitOn, _) => {
-            if let Some(c) = pick_letter("Turn BitLocker on", "You will get a recovery key. Save it somewhere other than this PC.\nWithout it, a locked drive cannot be opened by anyone.") {
-                text_job("Turning BitLocker on", move || tools::bitlocker_on(c));
-            }
-        }
-        (Act::BitOff, _) => {
-            if let Some(c) = pick_letter("Turn BitLocker off", "The drive's files will no longer be protected if it is stolen.") {
-                text_job("Turning BitLocker off", move || tools::bitlocker_off(c));
-            }
-        }
+        (Act::BitOn, _) => queue_tool(Job::Encrypt, pick_part("Turn BitLocker on", "You will get a recovery key. Save it somewhere other than this PC.\nWithout it, a locked drive cannot be opened by anyone.")),
+        (Act::BitOff, _) => queue_tool(Job::Decrypt, pick_part("Turn BitLocker off", "The drive's files will no longer be protected if it is stolen.")),
 
         (Act::Lost, _) => {
             let Some(d) = pick_disk("Find lost partitions", "Searches the unallocated space.", |d| d.style != Style::Raw) else { return };
@@ -866,7 +897,7 @@ fn act(what: Act) {
             let chosen = selected_rows();
             let Some((_, i, span)) = found.into_iter().find(|f| chosen.contains(&f.0)) else { return message(hwnd, "Select a found partition first.", true) };
             if queue(Op::Create { span, fs: String::new(), label: String::new(), letter: None }, i) {
-                act(Act::Page(0));
+                to_disks();
             }
         }
         (Act::Undelete, _) => {
@@ -965,24 +996,40 @@ fn act(what: Act) {
             }
         }
 
-        (Act::RepairBoot, _) => {
-            if let Some(c) = pick_letter("Repair startup files", "Pick the drive Windows is on. Its startup files are written again.") {
-                let spare = free_letters(&disks).last().and_then(|l| letter_of(l)).unwrap_or('Z');
-                text_job("Repairing", move || tools::repair_boot(&disks, c, spare));
-            }
-        }
+        (Act::RepairBoot, _) => queue_tool(Job::RepairBoot, pick_part("Repair startup files", "Pick the drive Windows is on. Its startup files are written again.")),
         (Act::MakeRescue, _) => {
             let Some(d) = pick_disk("Make rescue USB", "Uses this PC's own recovery system, so nothing is downloaded.\nPick a USB drive. Everything on it will be erased.", |d| !d.system && d.size >= rescue::SMALLEST) else { return };
             let Some(letter) = free_letters(&disks).last().and_then(|l| letter_of(l)) else { return message(hwnd, "All drive letters are in use.", true) };
-            if confirm_disk(hwnd, &d, "It will become a rescue USB.") {
-                text_job("Making the rescue USB", move || {
-                    let app = std::env::current_exe().map_err(|e| format!("Could not find the app: {e}"))?;
-                    rescue::build(&d, &app, letter, &mut progress).map(|_| "The rescue USB is ready. Start a PC from it and RustyDisk opens by itself.".into())
-                });
+            if queue(Op::Replace(With::Rescue(letter)), d.index) {
+                to_disks();
+            }
+        }
+        (Act::Open, Some(Pick::Part(i, at))) => {
+            if let Some(m) = disk(i).and_then(|d| d.parts.iter().find(|p| p.span.start == at).and_then(|p| p.vol.as_ref().and_then(|v| v.mounts.first().cloned()))) {
+                explorer(hwnd, m.as_ref(), false);
+            }
+        }
+        (Act::OpenFile | Act::ShowFile, _) => {
+            let first = selected_rows().first().copied();
+            let path = with(|a| match first.and_then(|n| a.rows.get(n)) { Some((_, Data::File(p))) => Some(p.clone()), _ => None });
+            if let Some(p) = path {
+                explorer(hwnd, &p, what == Act::ShowFile);
             }
         }
         (Act::BootEntries, _) => text_job("Reading boot entries", tools::boot_entries),
         _ => {}
+    }
+}
+
+/// Opens an address, folder or file, or shows a file in its folder. Goes through Explorer, so what opens does not
+/// get this program's administrator rights.
+fn explorer(hwnd: HWND, what: &Path, show: bool) {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(tools::windows_dir().join("explorer.exe"));
+    // Explorer reads its own command line, where only the path may be quoted. Paths cannot contain quotes.
+    c.raw_arg(format!("{}\"{}\"", if show { "/select," } else { "" }, what.display()));
+    if c.spawn().is_err() {
+        message(hwnd, &format!("Could not open {}", what.display()), true);
     }
 }
 
@@ -998,11 +1045,85 @@ fn on_disk(a: &App, path: &Path, i: u32) -> bool {
     home.is_some_and(|(_, v)| v.extents.iter().any(|e| e.0 == i))
 }
 
+/// The menu for a right click, or for the menu key. `at` is where the pointer is on the screen, if that opened it.
+fn context(hwnd: HWND, source: HWND, at: Option<POINT>) {
+    if with(|a| a.job.is_some()) {
+        return;
+    }
+    let list = with(|a| a.list);
+    let mut items: Vec<(&str, Act)> = vec![];
+    let mut place = at.unwrap_or(POINT { x: 0, y: 0 });
+    unsafe {
+        if at.is_none() {
+            // Below whatever has the focus.
+            let mut r: RECT = mem::zeroed();
+            GetWindowRect(source, &mut r);
+            place = POINT { x: r.left + px(8), y: if source == list { r.top + px(24) } else { r.bottom } };
+        }
+        if source == list {
+            if at.is_some() {
+                let mut p = place;
+                ScreenToClient(list, &mut p);
+                let hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, (p.y << 16 | p.x & 0xFFFF) as LPARAM) as usize;
+                // Right clicking outside the selection moves it, as in File Explorer.
+                if hit >> 16 == 0 && SendMessageW(list, LB_GETSEL, hit, 0) <= 0 {
+                    SendMessageW(list, LB_SETSEL, 0, -1);
+                    SendMessageW(list, LB_SETSEL, 1, hit as LPARAM);
+                }
+            }
+            let chosen = selected_rows();
+            with(|a| match chosen.first().and_then(|n| a.rows.get(*n)).map(|r| &r.1) {
+                Some(Data::File(_)) => items.extend([("Open", Act::OpenFile), ("Show in folder", Act::ShowFile), ("Recycle selected", Act::Recycle)]),
+                Some(Data::Deleted(..)) => items.push(("Save selected files", Act::SaveFiles)),
+                Some(Data::Lost(..)) => items.push(("Bring back selected partition", Act::BringBack)),
+                _ => {}
+            });
+        } else {
+            let mut p = place;
+            ScreenToClient(hwnd, &mut p);
+            let inside = |s: &Spec| (s.at[0]..s.at[0] + s.at[2]).contains(&p.x) && (s.at[1]..s.at[1] + s.at[3]).contains(&p.y);
+            let hit = with(|a| match at {
+                Some(_) => a.specs.iter().rev().find(|s| inside(s)).map(|s| s.act),
+                None => a.controls.iter().position(|c| c.0 == source).map(|i| a.specs[i].act),
+            });
+            match hit {
+                Some(Act::Select(pick)) => {
+                    with(|a| a.pick = Some(pick));
+                    render();
+                    let disks = with(|a| a.queue.result(&a.disks));
+                    if let Pick::Part(i, at) = pick {
+                        // Not one that is only planned so far.
+                        let real = with(|a| a.disks.iter().any(|d| d.index == i && d.parts.iter().any(|p| p.span.start == at && p.vol.as_ref().is_some_and(|v| !v.mounts.is_empty()))));
+                        if real {
+                            items.push(("Open", Act::Open));
+                        }
+                    }
+                    items.extend(actions_for(Some(pick), &disks).1);
+                }
+                Some(Act::Waiting) => items.extend([("Apply", Act::Apply), ("Undo last", Act::Undo), ("Undo all", Act::UndoAll)]),
+                _ => {
+                    items.push(("Refresh", Act::Refresh));
+                    if with(|a| a.page == 0) {
+                        items.extend(actions_for(None, &[]).1);
+                    }
+                    if with(|a| !a.queue.steps.is_empty()) {
+                        items.extend([("Apply", Act::Apply), ("Undo last", Act::Undo), ("Undo all", Act::UndoAll)]);
+                    }
+                }
+            }
+        }
+    }
+    let shown: Vec<draw::Item> = items.iter().map(|(name, a)| draw::Item { icon: icon(*a), text: (*name).into(), danger: matches!(a, Act::Erase | Act::Wipe | Act::Delete | Act::FormatDisk) }).collect();
+    if let Some(n) = draw::menu(hwnd, place, &shown) {
+        act(items[n].1);
+    }
+}
+
 fn apply(hwnd: HWND) {
     let (queue, disks) = with(|a| (a.queue.clone(), a.disks.clone()));
     let mut asked = Vec::new();
     for s in &queue.steps {
-        if matches!(s.op, Op::Erase | Op::Wipe { at: None }) && !asked.contains(&s.disk) {
+        if s.op.takes_disk() && !asked.contains(&s.disk) {
             let Some(d) = disks.iter().find(|d| d.index == s.disk) else { return };
             if !confirm_disk(hwnd, d, &s.describe()) {
                 return;
@@ -1010,12 +1131,15 @@ fn apply(hwnd: HWND) {
             asked.push(s.disk);
         }
     }
-    let loses = queue.steps.iter().any(|s| matches!(s.op, Op::Delete { .. } | Op::Format { .. } | Op::Wipe { .. } | Op::Erase));
-    let shown: Vec<String> = queue.steps.iter().take(8).enumerate().map(|(n, s)| format!("{}. {}", n + 1, s.describe())).collect();
+    let loses = queue.steps.iter().any(|s| s.op.loses_files());
+    let shown: Vec<String> = queue.list().iter().take(8).enumerate().map(|(n, s)| format!("{}. {s}", n + 1)).collect();
     let more = if queue.steps.len() > 8 { format!("\nand {} more", queue.steps.len() - 8) } else { String::new() };
-    let note = format!("{}{more}\n{}", shown.join("\n"), if loses { "Files on deleted, formatted or erased partitions will be lost." } else { "Your files are kept." });
-    let Some(a) = ask(hwnd, "Apply these changes?", &note, &[Field::Choice("When finished", vec!["Keep the PC on".into(), "Shut down".into()], 0)], "Apply", loses) else { return };
-    let off = a[0] == "Shut down";
+    let note = format!("{}{more}\n{}", shown.join("\n"), if loses { "Files on what is deleted, formatted, wiped or replaced will be lost." } else { "Your files are kept." });
+    // Someone has to be there to save the recovery key.
+    let stay = queue.steps.iter().any(|s| matches!(s.op, Op::Tool { job: Job::Encrypt, .. }));
+    let when = [Field::Choice("When finished", vec!["Keep the PC on".into(), "Shut down".into()], 0)];
+    let Some(a) = ask(hwnd, "Apply these changes?", &note, if stay { &[] } else { &when }, "Apply", loses) else { return };
+    let off = a.first().is_some_and(|a| a == "Shut down");
     start("Applying", move || {
         let mut q = queue;
         let r = q.apply(&mut |_, d, t| progress(d, t));
@@ -1028,8 +1152,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     unsafe {
         match msg {
             WM_DRAWITEM => {
-                draw::draw_item(&*(lp as *const DRAWITEMSTRUCT));
+                let d = &*(lp as *const DRAWITEMSTRUCT);
+                if d.CtlType == ODT_MENU { draw::draw_menu(d) } else { draw::draw_item(d) }
                 1
+            }
+            WM_MEASUREITEM => {
+                draw::measure_menu(h, &mut *(lp as *mut MEASUREITEMSTRUCT));
+                1
+            }
+            WM_CONTEXTMENU if ready => {
+                // The menu key gives no place, which Windows says with -1.
+                let at = (lp != -1).then_some(POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 });
+                context(h, if at.is_none() && wp as HWND == h { GetFocus() } else { wp as HWND }, at);
+                0
             }
             WM_ERASEBKGND => {
                 let mut r = mem::zeroed();

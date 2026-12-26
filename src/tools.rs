@@ -43,10 +43,6 @@ pub(crate) fn tool(name: &str, args: &[&str], input: &str, ok: i32) -> Res<Strin
     }
 }
 
-fn drive(letter: char) -> Res<String> {
-    if letter.is_ascii_uppercase() { Ok(format!("{letter}:")) } else { Err("Pick a drive letter.".into()) }
-}
-
 /// Only for scripts built from fixed text and numbers.
 pub(crate) fn powershell(script: &str) -> Res<String> {
     let strict = format!("$ErrorActionPreference = 'Stop'; {script}");
@@ -62,16 +58,15 @@ pub fn health() -> Res<String> {
 }
 
 /// Looks for file system errors. With `fix`, repairs them; that needs the drive to be free.
-pub fn check(letter: char, fix: bool) -> Res<String> {
-    let d = drive(letter)?;
+pub fn check(drive: &str, fix: bool) -> Res<String> {
     // "N" declines scheduling a check at the next start when the drive is in use.
-    let args = [d.as_str(), "/F"];
+    let args = [drive, "/F"];
     tool("chkdsk.exe", &args[..1 + fix as usize], "N\n", fix as i32)
 }
 
 /// Defragments hard disks and trims SSDs; Windows picks which.
-pub fn optimize(letter: char) -> Res<String> {
-    tool("Defrag.exe", &[&drive(letter)?, "/O"], "", 0)
+pub fn optimize(drive: &str) -> Res<String> {
+    tool("Defrag.exe", &[drive, "/O"], "", 0)
 }
 
 pub fn schedule_optimize(on: bool) -> Res<String> {
@@ -89,17 +84,17 @@ pub fn bitlocker_status() -> Res<String> {
 }
 
 /// Turns BitLocker on. The returned text holds the recovery key, which must be shown to the user.
-pub fn bitlocker_on(letter: char) -> Res<String> {
-    tool("manage-bde.exe", &["-on", &drive(letter)?, "-RecoveryPassword", "-UsedSpaceOnly"], "", 0)
+pub fn bitlocker_on(drive: &str) -> Res<String> {
+    tool("manage-bde.exe", &["-on", drive, "-RecoveryPassword", "-UsedSpaceOnly"], "", 0)
 }
 
-pub fn bitlocker_off(letter: char) -> Res<String> {
-    tool("manage-bde.exe", &["-off", &drive(letter)?], "", 0)
+pub fn bitlocker_off(drive: &str) -> Res<String> {
+    tool("manage-bde.exe", &["-off", drive], "", 0)
 }
 
 /// FAT32 to NTFS, keeping the files. `label` is the drive's current name, which the tool asks for.
-pub fn to_ntfs(letter: char, label: &str) -> Res<String> {
-    tool("convert.exe", &[&drive(letter)?, "/FS:NTFS"], &format!("{label}\nN\n"), 0)
+pub fn to_ntfs(drive: &str, label: &str) -> Res<String> {
+    tool("convert.exe", &[drive, "/FS:NTFS"], &format!("{label}\nN\n"), 0)
 }
 
 /// Checks whether the Windows disk can go from MBR to GPT. Changes nothing.
@@ -126,17 +121,16 @@ pub fn shrink_with_diskpart(disk: u32, partition: u32, mb: u64) -> Res<()> {
 }
 
 /// Rewrites the startup files of the Windows on `letter`, on the same disk, for both old and new firmware.
-/// `spare` is a free letter, because the startup partition usually has none.
-pub fn repair_boot(disks: &[Disk], letter: char, spare: char) -> Res<String> {
-    let windows = format!(r"{}\Windows", drive(letter)?);
+pub fn repair_boot(d: &Disk, letter: char) -> Res<String> {
+    let windows = format!(r"{letter}:\Windows");
     if !PathBuf::from(&windows).join(r"System32\winload.exe").exists() {
         return Err(format!("There is no Windows on {letter}:."));
     }
-    let root = format!("{letter}:\\");
-    let d = disks.iter().find(|d| d.parts.iter().any(|p| p.vol.as_ref().is_some_and(|v| v.mounts.contains(&root)))).ok_or("That drive is no longer connected.")?;
     let start = d.parts.iter().find(|p| if d.style == Style::Gpt { p.kind == EFI } else { p.active });
     let v = start.and_then(|p| p.vol.as_ref()).ok_or("This disk has no startup partition.")?;
     let old = v.mounts.iter().find(|m| m.len() == 3).and_then(|m| m.chars().next());
+    // The startup partition usually has no letter.
+    let spare = ('D'..='Z').rev().find(|c| !PathBuf::from(format!("{c}:\\")).exists()).ok_or("All drive letters are in use.")?;
     if old.is_none() {
         disk::set_letter(v, Some(spare)).map_err(say("Could not open the startup partition"))?;
     }
@@ -174,6 +168,6 @@ mod tests {
         assert!(tool("cmd.exe", &["/c", "echo hello"], "", 0).unwrap().contains("hello"));
         assert!(tool("cmd.exe", &["/c", "exit 3"], "", 0).unwrap_err().contains("code 3"));
         assert!(tool("cmd.exe", &["/c", "exit 1"], "", 1).is_ok());
-        assert!(check('1', false).is_err() && repair_boot(&[], '"', 'S').is_err());
+        assert!(check("1:", false).is_err());
     }
 }

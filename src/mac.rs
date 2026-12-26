@@ -1,7 +1,7 @@
 //! Reading and changing disks on macOS, with the help of diskutil.
 use crate::{
     copy::Res,
-    disk::Volume,
+    disk::{Disk, Partition, Volume},
     unix::{Found, space, tool, user_home},
 };
 use std::{
@@ -178,6 +178,19 @@ pub fn release(index: u32) -> Res<Option<File>> {
 pub fn rescan(index: u32) {
     // macOS reads the table again by itself once the disk is closed. This also waits for that.
     let _ = tool("mount", "diskutil", &["mountDisk", &name(index)]);
+}
+
+/// Looks for file system errors. With `fix`, repairs them.
+pub fn check(index: u32, number: u32, _: &str, fix: bool) -> Res<String> {
+    let (what, verb) = if fix { ("Not everything could be repaired", "repairVolume") } else { ("Problems were found", "verifyVolume") };
+    tool(what, "diskutil", &[verb, &part_path(index, number)])
+}
+
+/// Changes the partition and its file system together.
+pub fn resize(d: &Disk, p: &Partition, fs: &str, len: u64) -> Res<()> {
+    let (dev, size) = (part_path(d.index, p.number), format!("{len}B"));
+    let args: &[&str] = if fs == "APFS" { &["apfs", "resizeContainer", &dev, &size] } else { &["resizeVolume", &dev, &size] };
+    tool("Could not change the size", "diskutil", args).map(|_| ())
 }
 
 pub fn format(index: u32, number: u32, fs: &str, label: &str) -> Res<()> {

@@ -23,6 +23,10 @@ pub enum Edit<'a> {
     Add(Span, Kind, u8, &'a str, [u8; 16]),
     Remove(u64),
     SetKind(u64, Kind, u8),
+    /// Start and new length.
+    Resize(u64, u64),
+    /// Marks what old PCs start from. Only MBR disks have this.
+    Active(u64),
 }
 
 /// Bytes to write, in this order.
@@ -166,6 +170,11 @@ pub fn edit(first: &[u8], size: u64, sector: u64, change: Edit) -> Result<Writes
                 let i = at(&mut entries, from)?;
                 entries[i..i + 16].copy_from_slice(&kind_bytes(kind));
             }
+            Edit::Resize(from, len) => {
+                let i = at(&mut entries, from)?;
+                entries[i + 40..i + 48].copy_from_slice(&((from + len) / sector - 1).to_le_bytes());
+            }
+            Edit::Active(_) => return Err("Only partitions on MBR disks can be marked active.".into()),
             Edit::Init(..) => unreachable!(),
         }
         gpt::seal(&mut h, &entries);
@@ -173,10 +182,10 @@ pub fn edit(first: &[u8], size: u64, sector: u64, change: Edit) -> Result<Writes
     }
     let mut mbr = first[..s].to_vec();
     let at = |from: u64| slots.iter().find(|x| x.3 * sector == from).map(|x| 446 + x.0 * 16).ok_or_else(gone);
+    let big = |n: u64| u32::try_from(n / sector).map_err(|_| "MBR disks cannot use space past 2 TB.");
     match change {
         Edit::Add(span, _, kind, ..) => {
             let i = (0..4).find(|i| mbr[446 + i * 16 + 4] == 0).ok_or("An MBR disk can hold four primary partitions.")?;
-            let big = |n: u64| u32::try_from(n / sector).map_err(|_| "MBR disks cannot use space past 2 TB.");
             let e = &mut mbr[446 + i * 16..462 + i * 16];
             e.copy_from_slice(&[0, 0xFE, 0xFF, 0xFF, kind, 0xFE, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]);
             e[8..12].copy_from_slice(&big(span.start)?.to_le_bytes());
@@ -191,6 +200,15 @@ pub fn edit(first: &[u8], size: u64, sector: u64, change: Edit) -> Result<Writes
             if let Ok(i) = at(from) {
                 mbr[i + 4] = kind;
             }
+        }
+        Edit::Resize(from, len) => {
+            let i = at(from)?;
+            mbr[i + 12..i + 16].copy_from_slice(&big(len)?.to_le_bytes());
+        }
+        Edit::Active(from) => {
+            let i = at(from)?;
+            (0..4).for_each(|n| mbr[446 + n * 16] = 0);
+            mbr[i] = 0x80;
         }
         Edit::Init(..) => unreachable!(),
     }
@@ -238,8 +256,11 @@ mod tests {
                 }
                 apply(&mut disk, sector, Edit::SetKind(21 * MIB, EFI, 0x83)).unwrap();
                 apply(&mut disk, sector, Edit::Remove(MIB)).unwrap();
+                apply(&mut disk, sector, Edit::Resize(21 * MIB, 30 * MIB)).unwrap();
+                assert_eq!(apply(&mut disk, sector, Edit::Active(21 * MIB)).is_ok(), style == Style::Mbr);
                 let t = look(&disk, sector);
-                assert_eq!((t.style, t.parts.len(), t.parts[0].number, t.parts[0].span), (style, 1, 2, span(21, 20)));
+                assert_eq!((t.style, t.parts.len(), t.parts[0].number, t.parts[0].span), (style, 1, 2, span(21, 30)));
+                assert_eq!(t.parts[0].active, style == Style::Mbr);
                 assert_eq!(t.parts[0].kind, if style == Style::Gpt { EFI } else { (0x83, 0, 0, [0; 8]) });
                 assert!(t.usable.start <= MIB && t.usable.end() <= SIZE);
                 if style == Style::Gpt {

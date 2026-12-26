@@ -45,6 +45,7 @@ for look in light dark; do
   click 330 170; shot "$look-dialog"
   xdotool key Escape
   click 90 36; click 560 130; shot "$look-picked"
+  xdotool mousemove 560 130 click 3; shot "$look-menu"; xdotool key Escape
   if [ $look = light ]; then
     # Add a partition the way a person would, then check that it is really there.
     row=$((116 + 98 * (2 + $(lsblk -dno TYPE | grep -c disk)))) # the buttons are below the last disk

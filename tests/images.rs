@@ -5,7 +5,7 @@ use rustydisk::{
     copy,
     disk::{Disk, FORMATS, Style, can_make, name, part_path, snapshot},
     layout::{MIB, Span},
-    ops::{Op, Queue, Step, preview},
+    ops::{Job, Op, Queue, RESIZABLE, Step, With, preview},
 };
 use std::{
     fs,
@@ -51,9 +51,10 @@ impl Image {
         let dir = PathBuf::from(format!("{}-{number}", self.file.display()));
         fs::create_dir_all(&dir).unwrap();
         let dev = part_path(self.index, number);
+        // diskutil lists the whole disk, so keep to the line about this partition.
         // An APFS partition holds a container, whose volume is what gets mounted.
         // macOS mounts new volumes by itself, which can get in between, so check that ours is where it should be.
-        let mac = format!("d={}; for i in 1 2 3 4 5; do v=$(diskutil list {dev} | grep -o 'Container disk[0-9]*' | sed 's/Container //'); p=${{v:-{dev}}}${{v:+s1}}; diskutil unmount force $p; diskutil mount -mountPoint $d $p; [ $(stat -f %d $d) != $(stat -f %d $d/..) ] && exit 0; sleep 1; done; diskutil list; mount; exit 1", dir.display());
+        let mac = format!("d={}; for i in 1 2 3 4 5; do v=$(diskutil list {dev} | awk '$NF == \"{}\"' | grep -o 'Container disk[0-9]*' | sed 's/Container //'); p=${{v:-{dev}}}${{v:+s1}}; diskutil unmount force $p; diskutil mount -mountPoint $d $p; [ $(stat -f %d $d) != $(stat -f %d $d/..) ] && exit 0; sleep 1; done; diskutil list; mount; exit 1", dir.display(), dev.trim_start_matches("/dev/"));
         sh(&if MAC { mac } else { format!("mount {dev} {}", dir.display()) });
         let r = f(&dir);
         sh(&format!("sync; {} {}", if MAC { "diskutil unmount" } else { "umount" }, dir.display()));
@@ -139,7 +140,7 @@ fn scenario(style: Style) {
     // Clone and back up. The copies must hold the same files.
     let copy_to = Image::new("copy", 800);
     let ok = &mut |_, _| true;
-    copy::clone_disk(&img.now(), &copy_to.now(), ok).unwrap();
+    copy_to.run(Op::Replace(With::Clone(Box::new(img.now())))).unwrap();
     let file = img.file.with_extension("rdimg");
     copy::save_image(&img.now(), &file, ok).unwrap();
     for round in ["clone", "restore"] {
@@ -150,7 +151,7 @@ fn scenario(style: Style) {
         if round == "clone" {
             copy_to.run(Op::Erase).unwrap();
             assert_eq!((copy_to.now().style, copy_to.now().parts.len()), (Style::Raw, 0));
-            copy::restore_image(&file, &copy_to.now(), ok).unwrap();
+            copy_to.run(Op::Replace(With::Image(file.clone()))).unwrap();
         }
     }
     fs::remove_file(&file).unwrap();
@@ -174,13 +175,75 @@ fn scenario(style: Style) {
     // A file written as is ends up on the disk as is.
     let iso = img.file.with_extension("iso");
     fs::write(&iso, &data).unwrap();
-    copy::write_iso(&iso, &img.now(), ok).unwrap();
+    img.run(Op::Replace(With::Iso(iso.clone()))).unwrap();
     assert_eq!(fs::read(&img.dev).unwrap()[..data.len()], data);
     fs::remove_file(&iso).unwrap();
     img.run(Op::Wipe { at: None }).unwrap();
     assert!(fs::read(&img.dev).unwrap().iter().all(|b| *b == 0));
     assert!(copy::surface_test(&img.now(), ok).unwrap().is_empty());
     assert!(copy::speed_test(&img.now()).unwrap().0 > 0.0);
+}
+
+/// Grows and shrinks a partition of each kind with a file in it, next to one that must not change.
+fn resizing(style: Style) {
+    let data: Vec<u8> = (0..30_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let img = Image::new(if style == Style::Gpt { "gpt-size" } else { "mbr-size" }, 1000);
+    let same = |n: u32| img.inside(n, |dir| fs::read(dir.join("a.bin")).unwrap() == data);
+    let kinds: Vec<&str> = RESIZABLE.iter().copied().filter(|f| can_make(f) && !(style == Style::Mbr && *f == "APFS")).collect();
+    for fs in kinds {
+        println!("{style:?}: {fs}");
+        // Works whatever was on the disk before.
+        img.run(Op::FormatDisk { style, fs: "exFAT".into(), label: "ALL".into(), letter: None }).unwrap();
+        let d = img.now();
+        assert_eq!((d.style, d.parts.len(), d.room_after(&d.parts[0])), (style, 1, 0));
+        assert!(d.parts[0].span.len >= 997 * MIB && d.parts[0].vol.as_ref().is_some_and(|v| v.fs == "exFAT" && v.label == "ALL"));
+        img.run(Op::Delete { at: MIB }).unwrap();
+        for (start, len, fs) in [(1, 300, fs), (700, 100, "exFAT")] {
+            img.run(Op::Create { span: Span { start: start * MIB, len: len * MIB }, fs: fs.into(), label: "SIZE".into(), letter: None }).unwrap();
+        }
+        let (one, two) = (img.now().parts[0].number, img.now().parts[1].number);
+        [one, two].iter().for_each(|n| img.inside(*n, |dir| fs::write(dir.join("a.bin"), &data).unwrap()));
+        if MAC && style == Style::Mbr {
+            assert!(img.run(Op::Resize { at: MIB, len: 400 * MIB }).unwrap_err().contains("GPT"));
+            continue;
+        }
+        let d = img.now();
+        assert_eq!(d.room_after(&d.parts[0]), 399 * MIB);
+        for len in [699 * MIB, 350 * MIB, 400 * MIB] {
+            img.run(Op::Resize { at: MIB, len }).unwrap_or_else(|e| panic!("{fs} to {}: {e}", len / MIB));
+            let d = img.now();
+            // diskutil rounds to what the file system likes.
+            assert!(d.parts[0].span.len.abs_diff(len) < 2 * MIB, "{fs}: {} instead of {len}", d.parts[0].span.len);
+            assert_eq!(d.parts[1].span, Span { start: 700 * MIB, len: 100 * MIB });
+            let total: u64 = img.inside(one, |dir| sh(&format!("df -Pk {}", dir.display())).lines().nth(1).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap());
+            assert!((len * 8 / 10..=len).contains(&(total * 1024)), "{fs}: {total} KB in {len}");
+            assert!(same(one) && same(two), "{fs}");
+        }
+        assert!(img.run(Op::Resize { at: MIB, len: 5 * MIB }).is_err(), "{fs}: the file does not fit");
+        assert!(same(one));
+        for (n, job) in [(0, Job::Check), (0, Job::Repair), (1, Job::Check), (1, Job::Repair)] {
+            let r = img.run(Op::Tool { at: img.now().parts[n].span.start, job });
+            if n == 0 && fs == "btrfs" && job == Job::Repair { assert!(r.is_err()) } else { r.unwrap() }
+        }
+        assert!(same(one) && same(two), "{fs} after checking");
+        check(&img);
+    }
+    if style == Style::Mbr {
+        img.run(Op::Active { at: 700 * MIB }).unwrap();
+        assert_eq!(img.now().parts.iter().map(|p| p.active).collect::<Vec<_>>(), [false, true]);
+    }
+}
+
+#[test]
+#[ignore = "needs root"]
+fn gpt_sizes() {
+    resizing(Style::Gpt);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn mbr_sizes() {
+    resizing(Style::Mbr);
 }
 
 #[test]

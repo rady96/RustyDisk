@@ -5,7 +5,7 @@ use rustydisk::{
     copy,
     disk::{Disk, Style, snapshot},
     layout::{MIB, Span},
-    ops::{Op, Queue, Step},
+    ops::{Job, Op, Queue, Step, With},
     recover, rescue, vdisk,
 };
 use std::{fs, io::Write, path::PathBuf, sync::{Mutex, MutexGuard}, thread::sleep, time::{Duration, Instant}};
@@ -47,6 +47,7 @@ impl Vhd {
         }
         let t = Instant::now();
         q.apply(&mut |_, _, _| true).unwrap();
+        println!("{}", q.notes.join("\n"));
         println!("ok: {:.1?} disk {}: {}", t.elapsed(), self.index, ops.iter().map(|o| Step { disk: self.index, op: o.clone() }.describe()).collect::<Vec<_>>().join(", "));
     }
 
@@ -156,6 +157,10 @@ fn edit(style: Style, size: u64) {
     // Windows may add its own reserved partition to a new GPT disk, so start past it.
     a.apply(&[create(100, 100, "NTFS")]);
     fs::write(a.root(100 * MIB).join("file.bin"), &data).unwrap();
+    let d = a.disk();
+    let p = d.parts.iter().find(|p| p.span.start == 100 * MIB).unwrap();
+    a.apply(&[Op::Resize { at: 100 * MIB, len: p.span.len + d.room_after(p) }]);
+    assert!(a.disk().parts.iter().any(|p| p.span.len > (size - 103) * MIB), "extend");
     a.apply(&[Op::Resize { at: 100 * MIB, len: 160 * MIB }]);
     a.apply(&[Op::Resize { at: 100 * MIB, len: 140 * MIB }]);
     assert!(intact(&a, 100, &data), "resize");
@@ -180,6 +185,11 @@ fn formats(style: Style, size: u64) {
         healthy(&a, at, chkdsk_turn());
     }
 
+    a.apply(&[Job::Check, Job::Repair, Job::Optimize].map(|job| Op::Tool { at: 90 * MIB, job }));
+    fs::write(a.root(300 * MIB).join("file.bin"), &data).unwrap();
+    a.apply(&[Op::Tool { at: 300 * MIB, job: Job::ToNtfs }]);
+    assert!(intact(&a, 300, &data) && a.disk().parts[1].vol.as_ref().unwrap().fs == "NTFS", "converted: {:?}", a.disk());
+
     let file = fs::File::create(a.root(90 * MIB).join("open.txt")).unwrap();
     let mut q = Queue::default();
     q.add(&snapshot().unwrap(), Step { disk: a.index, op: Op::Delete { at: 90 * MIB } }).unwrap();
@@ -191,6 +201,13 @@ fn formats(style: Style, size: u64) {
     let hit = lost.iter().find(|l| l.span.start == 90 * MIB).expect("lost partition not found");
     a.apply(&[Op::Create { span: hit.span, fs: "".into(), label: "".into(), letter: None }]);
     assert!(intact(&a, 90, &data), "lost partition");
+    for style in [Style::Gpt, Style::Mbr] {
+        a.apply(&[Op::FormatDisk { style, fs: "NTFS".into(), label: "ALL".into(), letter: None }]);
+        let d = a.disk();
+        let p = d.parts.iter().max_by_key(|p| p.span.len).unwrap();
+        assert!(d.style == style && p.span.len + 40 * MIB > d.size && d.room_after(p) == 0, "{d:?}");
+        assert_eq!(p.vol.as_ref().map(|v| (v.fs.as_str(), v.label.as_str())), Some(("NTFS", "ALL")));
+    }
     a.apply(&[Op::Erase]);
 }
 
@@ -203,14 +220,14 @@ fn copies(style: Style, sizes: [u64; 3]) {
     a.root(210 * MIB);
     assert!(copy::clone_disk(&a.disk(), &small.disk(), &mut |_, _| true).unwrap_err().contains("too small"));
 
-    copy::clone_disk(&a.disk(), &b.disk(), &mut |_, _| true).unwrap();
+    b.apply(&[Op::Replace(With::Clone(Box::new(a.disk())))]);
     assert!(intact(&b, 100, &data), "clone");
 
     let img = Temp(std::env::temp_dir().join(format!("rustydisk-{}-{style:?}.img", std::process::id())));
     copy::save_image(&a.disk(), &img.0, &mut |_, _| true).unwrap();
     b.apply(&[Op::Wipe { at: None }]);
     assert!(b.disk().parts.is_empty());
-    copy::restore_image(&img.0, &b.disk(), &mut |_, _| true).unwrap();
+    b.apply(&[Op::Replace(With::Image(img.0.clone()))]);
     assert!(intact(&b, 100, &data), "image");
 
     // Windows reuses the first free slot in its file list, so give it others to take before the one that matters.
