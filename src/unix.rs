@@ -14,11 +14,11 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    ffi::CString,
+    ffi::{CStr, CString, OsStr},
     fs::File,
     io,
-    os::{fd::AsRawFd, unix::fs::FileExt},
-    path::Path,
+    os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::FileExt, process::CommandExt}},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
@@ -264,4 +264,43 @@ pub(crate) fn give_to_user(f: &File) {
 pub fn as_user() -> Res<()> {
     let Some((uid, gid)) = user() else { return Ok(()) };
     if system::thread_user(uid, gid) { Ok(()) } else { Err("Could not switch to your account.".into()) }
+}
+
+/// The home folder of the person using the app.
+pub fn user_home() -> Option<PathBuf> {
+    let Some((uid, _)) = user() else { return std::env::var_os("HOME").map(PathBuf::from) };
+    let p = unsafe { libc::getpwuid(uid) };
+    if p.is_null() { None } else { Some(OsStr::from_bytes(unsafe { CStr::from_ptr((*p).pw_dir) }.to_bytes()).into()) }
+}
+
+/// Starts a program as the person using the app, not as root.
+pub fn user_command(program: &str) -> Command {
+    let mut c = Command::new(program);
+    if let Some((uid, gid)) = user() {
+        c.uid(uid).gid(gid);
+        if let Some(h) = user_home() {
+            c.env("HOME", h);
+        }
+    }
+    c
+}
+
+/// The disks a file or folder is on. A file that does not exist yet counts as its folder.
+pub fn disks_of(path: &Path) -> Vec<u32> {
+    let real = if path.exists() { path } else { path.parent().unwrap_or(path) };
+    let Ok(o) = Command::new("df").arg("-P").arg("--").arg(real).env("LC_ALL", "C").output() else { return vec![] };
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    text.lines().nth(1).and_then(|l| l.split_whitespace().next()).map_or(vec![], system::roots)
+}
+
+pub fn trash(path: &Path) -> Res<()> {
+    system::trash(path)
+}
+
+/// Starts the app again as root and waits for it. Ok(true) means this copy has nothing left to do.
+pub fn elevate() -> Res<bool> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(false);
+    }
+    system::elevate()
 }

@@ -2,7 +2,7 @@
 use crate::{
     copy::Res,
     disk::Volume,
-    unix::{Found, space, tool},
+    unix::{Found, space, tool, user_command},
 };
 use std::{
     collections::HashMap,
@@ -231,6 +231,35 @@ pub fn format(index: u32, number: u32, fs: &str, label: &str) -> Res<()> {
     tool("Could not format it", program, args)?;
     let _ = tool("udev", "udevadm", &["settle", "--timeout=10"]);
     Ok(())
+}
+
+/// The disks behind a device such as /dev/mapper/home.
+pub fn roots(dev: &str) -> Vec<u32> {
+    let Ok(real) = fs::canonicalize(dev) else { return vec![] };
+    let Some(k) = real.file_name().map(|n| n.to_string_lossy().into_owned()) else { return vec![] };
+    devices().unwrap_or_default().into_iter().filter(|(r, _)| r["KNAME"] == k).flat_map(|(_, roots)| roots).filter_map(|n| {
+        let (a, b) = sys(&n, "dev")?.split_once(':').map(|(a, b)| (a.parse::<u32>(), b.parse::<u32>()))?;
+        Some(a.ok()? << 20 | b.ok()?)
+    }).collect()
+}
+
+pub fn trash(path: &Path) -> Res<()> {
+    let o = user_command("gio").arg("trash").arg("--").arg(path).output().map_err(|e| format!("The Trash needs gio: {e}"))?;
+    if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+}
+
+pub fn elevate() -> Res<bool> {
+    let help = "Close this window and start RustyDisk from a terminal with: sudo -E rustydisk";
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // pkexec clears these, and without them a window cannot open.
+    let keep = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "LANG"];
+    let vars = keep.iter().filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}")));
+    match std::process::Command::new("pkexec").arg("env").args(vars).arg(exe).status().map(|s| s.code()) {
+        // 126 means the person closed the password window.
+        Ok(Some(0 | 126)) => Ok(true),
+        Ok(_) => Err(format!("It could not start as administrator. {help}")),
+        Err(_) => Err(format!("pkexec is not installed, so it cannot ask for your password. {help}")),
+    }
 }
 
 #[cfg(test)]

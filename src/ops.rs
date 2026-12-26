@@ -259,6 +259,7 @@ mod tests {
             usable: Span { start: MIB, len: 998 * MIB }, parts: vec![part(1, 1, 100, EFI), part(2, 101, 400, BASIC)], extended: None, system,
         }
     }
+    #[cfg(windows)]
     fn step(op: Op) -> Step {
         Step { disk: 1, op }
     }

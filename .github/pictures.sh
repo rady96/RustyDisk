@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Opens the app on a disk image and takes pictures of each page. Only for GitHub's own machines.
+set -euo pipefail
+[ -n "${CI:-}" ] || { echo "This is only for GitHub's machines."; exit 1; }
+mkdir -p pictures
+app=target/debug/rustydisk
+truncate -s 900M a.img
+truncate -s 600M b.img
+
+if [ "$(uname)" = Darwin ]; then
+  disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage a.img | awk '{print $1}')
+  hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage b.img
+  diskutil partitionDisk "$disk" GPT APFS Photos 400M ExFAT SHARE 200M "Free Space" "" R
+  sudo -E "$app" > pictures/log.txt 2>&1 &
+  sleep 20
+  screencapture -x pictures/disks.png
+  sudo pgrep -x rustydisk
+  sudo pkill -x rustydisk
+  exit
+fi
+
+disk=$(sudo losetup -fP --show a.img)
+sudo losetup -fP b.img
+printf 'label: gpt\n,400M,L,\n,200M,L,\n' | sudo sfdisk -q "$disk"
+sudo udevadm settle
+sudo mkfs.ext4 -q -L Photos "${disk}p1"
+sudo mkfs.exfat -L SHARE "${disk}p2" > /dev/null
+mkdir -p mnt && sudo mount "${disk}p1" mnt
+export DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1
+Xvfb :9 -screen 0 1080x680x24 +extension GLX > /dev/null 2>&1 &
+sleep 2
+shot() { sleep 1.5; import -window root "pictures/$1.png"; }
+click() { xdotool mousemove "$1" "$2" click 1; }
+for look in light dark; do
+  [ $look = dark ] && export RUSTYDISK_DARK=1
+  sudo -E "$app" > "pictures/log-$look.txt" 2>&1 &
+  sleep 8
+  xdotool search --name RustyDisk windowmove 0 0 windowsize 1080 680
+  shot "$look-disks"
+  click 90 80;  shot "$look-health"
+  click 90 124; shot "$look-recover"
+  click 90 168; shot "$look-cleanup"
+  click 330 170; shot "$look-dialog"
+  xdotool key Escape
+  click 90 36; click 560 130; shot "$look-picked"
+  sudo pgrep -x rustydisk
+  sudo pkill -x rustydisk
+  sleep 1
+done

@@ -1,5 +1,6 @@
 //! Real disk changes, only ever on virtual disks created here. Needs admin:
 //! cargo test --test vhd -- --ignored --nocapture
+#![cfg(windows)]
 use rustydisk::{
     copy,
     disk::{Disk, Style, snapshot},

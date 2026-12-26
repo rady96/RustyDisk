@@ -2,7 +2,7 @@
 use crate::{
     copy::Res,
     disk::Volume,
-    unix::{Found, space, tool},
+    unix::{Found, space, tool, user_home},
 };
 use std::{
     collections::HashMap,
@@ -10,6 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::fd::AsRawFd,
+    path::Path,
     thread::sleep,
     time::Duration,
 };
@@ -183,6 +184,37 @@ pub fn format(index: u32, number: u32, fs: &str, label: &str) -> Res<()> {
     let kind = match fs { "HFS+" => "JHFS+", "exFAT" => "ExFAT", f => f };
     let label = if label.is_empty() { "Untitled" } else { label };
     tool("Could not format it", "diskutil", &["eraseVolume", kind, label, &part_path(index, number)]).map(|_| ())
+}
+
+/// The disks behind a device such as /dev/disk3s5.
+pub fn roots(dev: &str) -> Vec<u32> {
+    let Some(n) = whole(dev) else { return vec![] };
+    match containers().unwrap_or_default().iter().find(|c| whole(&c.disk) == Some(n)) {
+        Some(c) => c.stores.iter().filter_map(|s| whole(s)).collect(),
+        None => vec![n],
+    }
+}
+
+/// Runs on a thread that already acts as the person using the app.
+pub fn trash(path: &Path) -> Res<()> {
+    let (Some(home), Some(file)) = (user_home(), path.file_name()) else { return Err("The Trash was not found.".into()) };
+    let folder = home.join(".Trash");
+    let mut to = folder.join(file);
+    let mut n = 1;
+    while to.symlink_metadata().is_ok() {
+        n += 1;
+        to = folder.join(format!("{n} {}", file.to_string_lossy()));
+    }
+    fs::rename(path, to).map_err(|e| e.to_string())
+}
+
+pub fn elevate() -> Res<bool> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = "do shell script \"RUSTYDISK_UID=\" & (system attribute \"RUSTYDISK_UID\") & \" \" & quoted form of (system attribute \"RUSTYDISK_EXE\") & \" >/dev/null 2>&1 &\" with prompt \"RustyDisk needs administrator rights to work with disks.\" with administrator privileges";
+    let o = std::process::Command::new("osascript").args(["-e", script]).env("RUSTYDISK_EXE", exe).env("RUSTYDISK_UID", unsafe { libc::getuid() }.to_string()).output().map_err(|e| e.to_string())?;
+    let why = String::from_utf8_lossy(&o.stderr);
+    // -128 means the person closed the password window.
+    if o.status.success() || why.contains("-128") { Ok(true) } else { Err(format!("It could not start as administrator: {}", why.trim())) }
 }
 
 #[cfg(test)]

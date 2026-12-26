@@ -3,13 +3,12 @@ use crate::copy::{Res, say};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
-use std::os::windows::{fs::MetadataExt, process::CommandExt};
+use std::{os::windows::{fs::MetadataExt, process::CommandExt}, process::Command};
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, SystemTime},
 };
 
@@ -141,7 +140,7 @@ pub fn move_folder(from: &Path, to: &Path) -> Res<()> {
             .args(["/E", "/COPYALL", "/DCOPY:DAT", "/XJ", "/R:1", "/W:1", "/NFL", "/NDL", "/NP"]).output().map_err(say("Could not copy the folder"))?;
         #[cfg(unix)]
         // Keeps permissions, dates and links.
-        let done = Command::new("cp").args(if cfg!(target_os = "macos") { ["-R", "-p", "--"] } else { ["-a", "-T", "--"] }).arg(&aside).arg(to).output().map_err(say("Could not copy the folder"))?;
+        let done = crate::unix::user_command("cp").args(if cfg!(target_os = "macos") { ["-R", "-p", "--"] } else { ["-a", "-T", "--"] }).arg(&aside).arg(to).output().map_err(say("Could not copy the folder"))?;
         if if cfg!(windows) { done.status.code().is_none_or(|c| c >= 8) } else { !done.status.success() } {
             return Err("Some files could not be copied.".to_string());
         }

@@ -206,6 +206,8 @@ fn read_image(path: &Path, start: impl FnOnce(u32, Style, u64) -> Res<()>, mut e
 pub fn restore_image(path: &Path, to: &Disk, progress: Progress) -> Res<()> {
     // Read it all once first, so a damaged image never costs someone the target's data.
     read_image(path, |s, _, len| check_target(len, s as u64, to), |at, len, _| if progress(at / 2, len) { Ok(()) } else { Err(CANCELLED.into()) })?;
+    // While this is open, the disk cannot be unmounted if the image is on it.
+    let _open = File::open(path).map_err(say("Could not read the image"))?;
     let _locks = lock(to, whole(to))?;
     let dst = Raw::disk(to.index, true).map_err(say("Could not open the disk"))?;
     clear_ends(&dst, whole(to))?;
