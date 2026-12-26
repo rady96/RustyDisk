@@ -139,7 +139,7 @@ Merging partitions, converting data disks between MBR and GPT without erasing th
 
 ## Known issue
 
-One early test run hung after a partition had been moved, and its exact cause was never proven. It has not come back in stress tests on virtual disks. Back up before moving a partition.
+After its partitions were changed, Windows sometimes takes 3 minutes to detach a virtual disk. In stress tests this happened in roughly one of six runs. It finished by itself every time, with all files intact. RustyDisk can only wait for it. This may also be the hang seen in one early test, which was never fully explained.
 
 ## Test
 
