@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="RustyDisk logo">
+  <rect x="32" y="32" width="960" height="960" rx="210" fill="#B93A0A"/>
+  <circle cx="512" cy="512" r="350" fill="#FFF4EC"/>
+  <path d="M512 512V162A350 350 0 0 1 815.1 687Z" fill="#F2A65A"/>
+  <path d="M512 162V512L815.1 687" fill="none" stroke="#B93A0A" stroke-width="44"/>
+  <circle cx="512" cy="512" r="130" fill="#B93A0A"/>
+  <circle cx="512" cy="512" r="52" fill="#FFF4EC"/>
+</svg>

@@ -1,19 +1,89 @@
-# RustyDisk
+<p align="center"><img src="docs/images/logo.svg" width="112" alt="RustyDisk logo"></p>
 
-A free, open source disk manager for Windows 10 and 11. One small `.exe`, no installer.
+<h1 align="center">RustyDisk</h1>
 
-> **Early version.** Do not use it on disks you have not backed up.
+<p align="center">
+A free, open source disk manager for Windows 10 and 11.<br>
+One small program of about 650 KB, written in Rust. No installer.
+</p>
+
+<p align="center">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-B93A0A" alt="MIT license"></a>
+<img src="https://img.shields.io/badge/Windows-10%20and%2011-3A6EA5" alt="Windows 10 and 11">
+<img src="https://img.shields.io/badge/status-early%20version-6B6B75" alt="Early version">
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/disks-dark.png">
+  <img src="docs/images/disks-light.png" alt="The Disks page: one disk with its partitions, and the actions for the selected drive C">
+</picture>
+
+> [!WARNING]
+> **Early version.** Changing disks has only been tested on small virtual disks. Back up first, and do not use it on a disk you cannot afford to lose.
 
 ## What it does
 
-- **Disks:** create, delete, format, resize, split and move partitions, change letters, set up new disks, clone disks, back up to and restore from image files, write ISOs to USB, erase, and use virtual disks.
-- **Health:** drive health, speed test, surface test, optimizing, and BitLocker.
-- **Recover:** find lost partitions and deleted files on NTFS drives.
-- **Clean up:** space by folder, largest, duplicate and junk files, file shredder, and moving folders to another drive.
-- **Boot:** repair startup files, show boot entries, and convert the Windows disk from MBR to GPT.
-- **Rescue USB:** start a PC from USB straight into RustyDisk, even when its Windows does not start.
+<table>
+<tr>
+<td width="56" align="center"><img src="docs/images/icons/disks.svg" width="30" alt=""></td>
+<td><b>Disks</b><br>Create, delete, format, resize, split and move partitions. Change letters, set up new disks, clone them, back them up to a file and restore them, write ISOs to USB, erase, and use virtual disks.</td>
+</tr>
+<tr>
+<td width="56" align="center"><img src="docs/images/icons/health.svg" width="30" alt=""></td>
+<td><b>Health</b><br>Drive health, speed test, surface test, optimizing and BitLocker.</td>
+</tr>
+<tr>
+<td width="56" align="center"><img src="docs/images/icons/recover.svg" width="30" alt=""></td>
+<td><b>Recover</b><br>Find lost partitions, and deleted files on NTFS drives.</td>
+</tr>
+<tr>
+<td width="56" align="center"><img src="docs/images/icons/cleanup.svg" width="30" alt=""></td>
+<td><b>Clean up</b><br>Space by folder, largest, duplicate and junk files, a file shredder, and moving folders to another drive.</td>
+</tr>
+<tr>
+<td width="56" align="center"><img src="docs/images/icons/boot.svg" width="30" alt=""></td>
+<td><b>Boot</b><br>Repair startup files, show boot entries, and convert the Windows disk from MBR to GPT.</td>
+</tr>
+<tr>
+<td width="56" align="center"><img src="docs/images/icons/usb.svg" width="30" alt=""></td>
+<td><b>Rescue USB</b><br>Start a PC from USB straight into RustyDisk. <b>Not usable yet</b>, see <a href="#rescue-usb">below</a>.</td>
+</tr>
+</table>
 
 Partition changes wait in a list until you press **Apply**. The disk running Windows cannot be erased, and erasing any other disk asks you to confirm first.
+
+## Screenshots
+
+**Health**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/health-dark.png">
+  <img src="docs/images/health-light.png" alt="The Health page, with a card for each tool">
+</picture>
+
+**Clean up**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/cleanup-dark.png">
+  <img src="docs/images/cleanup-light.png" alt="The Clean up page, with a card for each tool">
+</picture>
+
+**Boot**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/boot-dark.png">
+  <img src="docs/images/boot-light.png" alt="The Boot page, with a card for each tool">
+</picture>
+
+## Get it
+
+There is no ready-made download yet. With [Rust](https://rustup.rs) installed, build it yourself:
+
+```
+cargo build --release
+```
+
+The program is `target\release\rustydisk.exe`. It asks for administrator rights, which Windows requires for changing disks.
 
 ## Not there yet
 
@@ -31,14 +101,6 @@ Merging partitions, converting data disks between MBR and GPT without erasing th
 ## Known issue
 
 One early test run hung after a partition had been moved, and its exact cause was never proven. It has not come back in stress tests on virtual disks. Back up before moving a partition.
-
-## Build
-
-```
-cargo build --release
-```
-
-The program is `target\release\rustydisk.exe`. It asks for administrator rights, which Windows requires for changing disks.
 
 ## Test
 
@@ -59,4 +121,4 @@ cargo test --test vhd stress -- --ignored --test-threads=1
 
 ## License
 
-MIT
+[MIT](LICENSE)
