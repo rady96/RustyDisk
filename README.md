@@ -77,7 +77,15 @@ Partition changes wait in a list until you press **Apply**. The disk running Win
 
 ## Get it
 
-There is no ready-made download yet. With [Rust](https://rustup.rs) installed, build it yourself:
+**[Download RustyDisk](https://github.com/rady96/RustyDisk/releases/latest)** for 64-bit Windows 10 and 11. It is a single `.exe` that you open, with nothing to install.
+
+Windows may say the publisher is unknown, because the program is not signed. GitHub builds the file from the source here, and you can check that yours is genuine:
+
+```
+gh attestation verify <file> --repo rady96/RustyDisk
+```
+
+Or, with [Rust](https://rustup.rs) installed, build it yourself:
 
 ```
 cargo build --release
