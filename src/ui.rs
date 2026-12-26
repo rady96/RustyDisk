@@ -493,7 +493,8 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
             } else {
                 v.extend([("Clone to another disk", Act::Clone), ("Back up to a file", Act::Backup), ("Restore from a file", Act::Restore), ("Write ISO", Act::Iso), ("Format disk", Act::FormatDisk), ("Erase", Act::Erase), ("Wipe zero", Act::Wipe)]);
             }
-            (format!("Disk {i}  {}", d.model), v)
+            let why = if d.system { ".  Windows runs from here, so pick one of its partitions instead." } else { "" };
+            (format!("Disk {i}  {}{why}", d.model), v)
         }
         Some(Pick::Part(i, at)) => {
             let Some((d, p)) = find(i).and_then(|d| d.parts.iter().find(|p| p.span.start == at).map(|p| (d, p))) else { return ("Pick a disk or partition".into(), vec![]) };
@@ -1099,6 +1100,7 @@ fn context(hwnd: HWND, source: HWND, at: Option<POINT>) {
                         }
                     }
                     items.extend(actions_for(Some(pick), &disks).1);
+                    items.push(("Refresh", Act::Refresh));
                 }
                 Some(Act::Waiting) => items.extend([("Apply", Act::Apply), ("Undo last", Act::Undo), ("Undo all", Act::UndoAll)]),
                 _ => {
