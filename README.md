@@ -4,7 +4,7 @@
 
 <p align="center">
 A free, open source disk manager for Windows, Mac and Linux.<br>
-Written in Rust. No installer, and only about 660 KB on Windows.
+Written in Rust. No installer, and only about 700 KB on Windows.
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ This is the Windows version. Mac and Linux have [most of it](#windows-mac-and-li
 <table>
 <tr>
 <td width="56" align="center"><img src="docs/images/icons/disks.svg" width="30" alt=""></td>
-<td><b>Disks</b><br>Create, delete, format, resize, split and move partitions. Change letters, set up new disks, clone them, back them up to a file and restore them, write ISOs to USB, erase, and use virtual disks.</td>
+<td><b>Disks</b><br>Create, delete, format, resize, extend, split and move partitions. Change letters, check and repair, and convert FAT32 to NTFS. Set up or format whole disks, clone them, back them up to a file and restore them, write ISOs to USB, erase, wipe with zeros, and use virtual disks.</td>
 </tr>
 <tr>
 <td width="56" align="center"><img src="docs/images/icons/health.svg" width="30" alt=""></td>
@@ -58,7 +58,7 @@ This is the Windows version. Mac and Linux have [most of it](#windows-mac-and-li
 </tr>
 </table>
 
-Partition changes wait in a list until you press **Apply**. The disk running Windows cannot be erased, and erasing any other disk asks you to confirm first.
+Everything that changes a disk waits in a list until you press **Apply**, and you can undo it until then. Right-click a disk, a partition, free space or a result to see what you can do with it. The disk running Windows cannot be erased, and replacing everything on any other disk asks you to confirm first.
 
 ## Screenshots
 
@@ -93,7 +93,9 @@ The Mac and Linux versions are new in 0.2.0 and do less than the Windows one:
 | Clone, back up and restore disks, write ISOs | Yes | Yes | Yes |
 | Speed and surface tests, recovery, clean-up tools | Yes | Yes | Yes |
 | New partitions can be | NTFS, exFAT, FAT32 | APFS, HFS+, exFAT, FAT32 | ext4, btrfs, NTFS, exFAT, FAT32 |
-| Resize, split and move partitions | Yes | No | No |
+| Format a whole disk, check and repair partitions | Yes | Yes | Yes |
+| Resize and extend | NTFS | APFS, HFS+ (GPT disks) | ext4, btrfs, NTFS |
+| Split and move partitions, drive letters | Yes | No | No |
 | Virtual disks, BitLocker, drive health, Boot and Rescue USB | Yes | No | No |
 
 On Mac and Linux, the disk running the system cannot be changed at all. These versions were tested on GitHub's machines with disk images, and nobody has tried them on a real desktop yet. If something does not work, please [open an issue](https://github.com/rady96/RustyDisk/issues).
@@ -124,7 +126,7 @@ The program is then in `target/release`.
 
 ## Not there yet
 
-Merging partitions, converting data disks between MBR and GPT without erasing them, NTFS to FAT32, dynamic disks, editing logical partitions, moving Windows to a new drive, Windows To Go, and SSD secure erase. On Mac and Linux, also resizing and moving partitions. On Windows, also formatting for Linux.
+Merging partitions, converting data disks between MBR and GPT without erasing them, NTFS to FAT32, dynamic disks, editing logical partitions, moving Windows to a new drive, Windows To Go, and SSD secure erase. On Mac and Linux, also moving partitions. On Windows, also formatting for Linux.
 
 ## Rescue USB
 

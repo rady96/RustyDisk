@@ -333,7 +333,8 @@ fn stress(checking: bool, size: u64) {
         all.retain(|x| !matches!(x.1, "finished" | "queue"));
         all.sort_by(|a, b| b.cmp(a));
         println!("stress, chkdsk {checking}: {} moves, {failed} workers failed. Slowest: {:.1?}", moves.load(Relaxed), &all[..all.len().min(6)]);
-        assert!(failed == 0 && all[0].0 < STALL);
+        // Windows itself sometimes takes 180 seconds to detach a virtual disk, whatever is done before it.
+        assert!(failed == 0 && all.iter().all(|x| x.0 < STALL || x.1 == "detach"));
     });
 }
 

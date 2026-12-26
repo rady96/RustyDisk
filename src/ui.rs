@@ -862,7 +862,7 @@ fn act(what: Act) {
         }
         (Act::Attach | Act::Detach, _) => {
             let Some(path) = dialog::pick_file(hwnd, ("Virtual disk", "*.vhdx;*.vhd"), None) else { return };
-            text_job("Working", move || if what == Act::Attach { vdisk::attach(&path).map(|i| format!("Disk {i} was attached.")) } else { vdisk::detach(&path).map(|_| "It was detached.".into()) });
+            text_job(if what == Act::Attach { "Attaching" } else { "Detaching. Windows can take up to 3 minutes" }, move || if what == Act::Attach { vdisk::attach(&path).map(|i| format!("Disk {i} was attached.")) } else { vdisk::detach(&path).map(|_| "It was detached.".into()) });
         }
 
         (Act::Health, _) => text_job("Reading drive health", tools::health),

@@ -4,7 +4,10 @@ RustyDisk now runs on Mac and Linux too. Download the file for your system below
 > **Early version.** Changing disks has only been tested on small virtual disks and disk images. Back up first, and do not use it on a disk you cannot afford to lose.
 
 **New**
-- **Mac and Linux versions:** see, create, delete, format and erase partitions, set up disks, clone, back up and restore, write ISOs, test disks, recover files and clean up. They cannot resize or move partitions yet, and nobody has tried them on a real desktop yet, so please [report](https://github.com/rady96/RustyDisk/issues) what does not work.
+- **Mac and Linux versions:** see, create, delete, format, resize, check and erase partitions, set up disks, clone, back up and restore, write ISOs, test disks, recover files and clean up. They cannot move partitions yet, and nobody has tried them on a real desktop yet, so please [report](https://github.com/rady96/RustyDisk/issues) what does not work.
+- **Everything waits for Apply:** cloning, restoring, writing ISOs, checking, converting, BitLocker, startup repair and the rescue USB now go on the same list as partition changes. The list says which partition each step is about.
+- **Extend** a partition into the free space behind it, and **Format disk** to turn a whole disk into one partition.
+- **Right-click** disks, partitions, free space and results.
 - `--help` and `--version`.
 - The Windows program now shows its name, version and source in its properties.
 - A **Buy me a coffee** button, if you want to support the project.
