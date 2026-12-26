@@ -8,7 +8,8 @@ use rustydisk::{
     disk::{Disk, Style, snapshot, wide},
     files,
     layout::{MIB, Span, gaps, human},
-    ops::{Op, Queue, Step, guard},
+    apply::{guard, unfinished},
+    ops::{Op, Queue, Step},
     recover::{self, Deleted},
     rescue,
     tools, vdisk,
@@ -1119,7 +1120,7 @@ pub fn run() {
         refresh();
         SetTimer(hwnd, 1, 250, None);
         ShowWindow(hwnd, if tools::in_rescue() { SW_SHOWMAXIMIZED } else { SW_SHOW });
-        if let Some(s) = rustydisk::ops::unfinished(&with(|a| a.disks.clone())) {
+        if let Some(s) = unfinished(&with(|a| a.disks.clone())) {
             let note = "A partition was being moved when the PC stopped. It cannot be used\nuntil the move is finished. Nothing is lost.";
             if ask(hwnd, "Finish the interrupted move?", note, &[], "Finish", false).is_some() && queue(s.op, s.disk) {
                 apply(hwnd);

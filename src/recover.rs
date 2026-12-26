@@ -229,6 +229,8 @@ pub fn deleted_files(d: &Disk, part: Span, progress: Progress) -> Res<Vec<Delete
 pub fn restore(d: &Disk, part: Span, f: &Deleted, to: &Path) -> Res<()> {
     let fail = "Could not save the file";
     let mut out = File::create_new(to).map_err(say(fail))?;
+    #[cfg(unix)]
+    crate::unix::give_to_user(&out);
     let list = match &f.content {
         Content::Inside(data) => return out.write_all(data).map_err(say(fail)),
         Content::Runs(list) => list,

@@ -1,10 +1,13 @@
 //! Space map, large and duplicate files, junk, and moving folders to another drive.
 use crate::copy::{Res, say};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read},
-    os::windows::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime},
@@ -21,6 +24,8 @@ pub struct Scan {
 pub fn scan(root: &Path, keep_going: &mut dyn FnMut(usize) -> bool) -> Scan {
     let mut out = Scan::default();
     let mut todo = vec![root.to_path_buf()];
+    #[cfg(unix)]
+    let (disk, mut seen) = (fs::metadata(root).map(|m| m.dev()).ok(), std::collections::HashSet::new());
     while let Some(dir) = todo.pop() {
         if !keep_going(out.files.len()) {
             break;
@@ -31,8 +36,15 @@ pub fn scan(root: &Path, keep_going: &mut dyn FnMut(usize) -> bool) -> Scan {
         };
         for e in list.flatten() {
             let Ok(m) = e.metadata() else { continue };
+            #[cfg(windows)]
             const REPARSE_POINT: u32 = 0x400;
+            #[cfg(windows)]
             if m.file_attributes() & REPARSE_POINT != 0 {
+                continue;
+            }
+            // Stay on this disk, skip links and devices, and count a file with several names once.
+            #[cfg(unix)]
+            if Some(m.dev()) != disk || !(m.is_dir() || m.is_file()) || (m.is_file() && m.nlink() > 1 && !seen.insert(m.ino())) {
                 continue;
             }
             if m.is_dir() { todo.push(e.path()) } else { out.files.push((e.path(), m.len())) }
@@ -98,11 +110,14 @@ pub fn duplicates(s: &Scan, keep_going: &mut dyn FnMut(usize) -> bool) -> Vec<Ve
     out
 }
 
-/// Temporary files untouched for a day, so running programs keep theirs.
+/// Temporary files nobody touched lately, so running programs keep theirs.
 pub fn junk() -> Vec<(PathBuf, u64)> {
-    let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or(r"C:\Windows".into()));
-    let old = SystemTime::now() - Duration::from_secs(24 * 3600);
-    [std::env::temp_dir(), root.join("Temp")].iter().flat_map(|d| scan(d, &mut |_| true).files)
+    #[cfg(windows)]
+    let (days, places) = (1, [std::env::temp_dir(), PathBuf::from(std::env::var_os("SystemRoot").unwrap_or(r"C:\Windows".into())).join("Temp")]);
+    #[cfg(unix)]
+    let (days, places) = (10, [PathBuf::from("/tmp"), "/var/tmp".into()].map(|p| fs::canonicalize(&p).unwrap_or(p)));
+    let old = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+    places.iter().flat_map(|d| scan(d, &mut |_| true).files)
         .filter(|(p, _)| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t < old)).collect()
 }
 
@@ -118,11 +133,16 @@ pub fn move_folder(from: &Path, to: &Path) -> Res<()> {
     // Renaming first proves nothing has the folder open.
     fs::rename(from, &aside).map_err(say("The folder is in use"))?;
     let result = (|| {
+        #[cfg(windows)]
         let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        #[cfg(windows)]
         // robocopy keeps permissions and dates. Its exit codes below 8 mean success.
         let done = Command::new(format!(r"{root}\System32\robocopy.exe")).arg(&aside).arg(to)
             .args(["/E", "/COPYALL", "/DCOPY:DAT", "/XJ", "/R:1", "/W:1", "/NFL", "/NDL", "/NP"]).output().map_err(say("Could not copy the folder"))?;
-        if done.status.code().is_none_or(|c| c >= 8) {
+        #[cfg(unix)]
+        // Keeps permissions, dates and links.
+        let done = Command::new("cp").args(if cfg!(target_os = "macos") { ["-R", "-p", "--"] } else { ["-a", "-T", "--"] }).arg(&aside).arg(to).output().map_err(say("Could not copy the folder"))?;
+        if if cfg!(windows) { done.status.code().is_none_or(|c| c >= 8) } else { !done.status.success() } {
             return Err("Some files could not be copied.".to_string());
         }
         let count = |p| scan(p, &mut |_| true);
@@ -131,8 +151,13 @@ pub fn move_folder(from: &Path, to: &Path) -> Res<()> {
         if sum(&a) != sum(&b) || a.skipped > 0 {
             return Err("The copy does not match the original.".to_string());
         }
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(to, from).map_err(say("Could not create the link"));
+        #[cfg(windows)]
         let text = |p: &Path| p.to_str().filter(|s| !s.contains(['"', '%'])).map(str::to_string).ok_or("That folder name cannot be used.".to_string());
+        #[cfg(windows)]
         let link = Command::new(format!(r"{root}\System32\cmd.exe")).raw_arg(format!("/d /c mklink /J \"{}\" \"{}\"", text(from)?, text(to)?)).output();
+        #[cfg(windows)]
         if link.is_ok_and(|o| o.status.success()) { Ok(()) } else { Err("Could not create the link.".to_string()) }
     })();
     if let Err(e) = result {
@@ -167,7 +192,7 @@ mod tests {
             Err(e) => assert!(e.contains("Nothing was moved"), "{e}"),
         }
         assert_eq!(fs::read_to_string(a.join("sub/2.txt")).unwrap(), "same");
-        let _ = fs::remove_dir(&a); // removes only the link, if there is one
+        let _ = if cfg!(windows) { fs::remove_dir(&a) } else { fs::remove_file(&a) }; // removes only the link, if there is one
         fs::remove_dir_all(&base).unwrap();
     }
 }

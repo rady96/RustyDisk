@@ -27,6 +27,9 @@ fn icon_resource(ico: &[u8]) -> Vec<u8> {
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=app.ico");
+    if env::var("CARGO_CFG_WINDOWS").is_err() {
+        return;
+    }
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let res = format!("{}\\app.res", env::var("OUT_DIR").unwrap());
     fs::write(&res, icon_resource(&fs::read("app.ico").unwrap())).unwrap();

@@ -3,7 +3,7 @@ name = "rustydisk"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Free, open source disk manager for Windows"
+description = "Free, open source disk manager for Windows, macOS and Linux"
 
 [[bin]]
 name = "rustydisk"
@@ -11,7 +11,7 @@ path = "src/main.rs"
 # Its manifest asks for admin, so Windows would refuse to start a test copy. The logic is tested in the library.
 test = false
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Vhd",
   "Win32_System_IO", "Win32_System_Ioctl",
@@ -19,6 +19,11 @@ windows-sys = { version = "0.101", features = [
   "Win32_Graphics_GdiPlus", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs",
   "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui-phosphor = "0.15"
+libc = "0.2"
 
 [profile.release]
 opt-level = "z"

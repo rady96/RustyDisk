@@ -1,18 +1,18 @@
 //! Raw reads and writes: clone, image, wipe, move, surface and speed tests.
 use crate::{
-    disk::{self, Disk, Handle, Style, open, query, wide},
+    disk::{Disk, OS, Style},
     gpt,
     layout::{MIB, Span, human},
 };
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::Path,
-    ptr,
     time::Instant,
 };
-use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*, System::Ioctl::*};
+#[cfg(windows)]
+use crate::disk;
+pub use crate::raw::{Raw, lock};
 
 pub type Res<T> = Result<T, String>;
 /// Called with (done, total). Returning false cancels.
@@ -32,75 +32,6 @@ pub(crate) fn buffer() -> Vec<Page> {
 }
 pub(crate) fn as_bytes(b: &mut [Page]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut u8, b.len() * 4096) }
-}
-
-/// A whole disk, opened for raw access.
-pub struct Raw(pub(crate) Handle);
-
-impl Raw {
-    pub fn disk(index: u32, write: bool) -> io::Result<Raw> {
-        Self::path(&format!(r"\\.\PhysicalDrive{index}"), write)
-    }
-
-    fn path(path: &str, write: bool) -> io::Result<Raw> {
-        let access = if write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ };
-        let h = unsafe {
-            CreateFileW(wide(path).as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, ptr::null_mut())
-        };
-        if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(Raw(Handle(h))) }
-    }
-
-    fn seek(&self, at: u64) -> io::Result<()> {
-        if unsafe { SetFilePointerEx(self.0.0, at as i64, ptr::null_mut(), FILE_BEGIN) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
-    }
-
-    pub(crate) fn read(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.seek(at)?;
-        let mut n = 0;
-        if unsafe { ReadFile(self.0.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, ptr::null_mut()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if n as usize == buf.len() { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
-    }
-
-    fn write(&self, at: u64, buf: &[u8]) -> io::Result<()> {
-        self.seek(at)?;
-        let mut n = 0;
-        if unsafe { WriteFile(self.0.0, buf.as_ptr(), buf.len() as u32, &mut n, ptr::null_mut()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if n as usize == buf.len() { Ok(()) } else { Err(io::ErrorKind::WriteZero.into()) }
-    }
-
-    fn flush(&self) -> io::Result<()> {
-        if unsafe { FlushFileBuffers(self.0.0) } == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
-    }
-
-    pub(crate) fn refresh(&self) {
-        // Failure is harmless: Windows rereads the table when the disk is next opened.
-        let _ = query(&self.0, IOCTL_DISK_UPDATE_PROPERTIES, &[], 8);
-    }
-}
-
-/// Locks and dismounts every volume touching `span`. Dropping the result unlocks them.
-pub fn lock(d: &Disk, span: Span) -> Res<Vec<Handle>> {
-    let mut held = Vec::new();
-    for v in d.parts.iter().filter(|p| p.span.start < span.end() && span.start < p.span.end()).filter_map(|p| p.vol.as_ref()) {
-        let name = v.mounts.first().cloned().unwrap_or("a volume without a letter".into());
-        let h = open(v.path.trim_end_matches('\\'), GENERIC_READ | GENERIC_WRITE).map_err(say(&format!("Could not open {name}")))?;
-        // Windows and virus scanners hold a drive briefly after it appears, so try for about 3 seconds.
-        let mut tries = 0;
-        while let Err(e) = query(&h, FSCTL_LOCK_VOLUME, &[], 8) {
-            tries += 1;
-            if tries == 12 {
-                return Err(format!("{name} is in use. Close any programs using it and try again. ({e})"));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        query(&h, FSCTL_DISMOUNT_VOLUME, &[], 8).map_err(say(&format!("Could not dismount {name}")))?;
-        held.push(h);
-    }
-    Ok(held)
 }
 
 fn whole(d: &Disk) -> Span {
@@ -156,7 +87,7 @@ fn used_end(d: &Disk) -> u64 {
 
 fn check_target(from_end: u64, from_sector: u64, to: &Disk) -> Res<()> {
     if to.system {
-        return Err("The disk running Windows cannot be overwritten.".into());
+        return Err(format!("The disk running {OS} cannot be overwritten."));
     }
     if from_sector != to.sector {
         return Err("The two disks use different sector sizes, so a direct copy would not work.".into());
@@ -173,7 +104,7 @@ pub fn clone_disk(from: &Disk, to: &Disk, progress: Progress) -> Res<()> {
         return Err("Pick two different disks.".into());
     }
     if from.system {
-        return Err("Windows is running from this disk, so its files are changing. Use Move Windows instead.".into());
+        return Err(format!("{OS} is running from this disk, so its files are changing."));
     }
     check_target(end, from.sector, to)?;
     let _locks = (lock(from, whole(from))?, lock(to, whole(to))?);
@@ -200,14 +131,17 @@ const MAGIC: &[u8; 8] = b"RDISKIMG";
 
 pub fn save_image(from: &Disk, path: &Path, progress: Progress) -> Res<()> {
     if from.system {
-        return Err("Windows is running from this disk, so its files are changing. Use Move Windows instead.".into());
+        return Err(format!("{OS} is running from this disk, so its files are changing."));
     }
     let _locks = lock(from, whole(from))?;
     let src = Raw::disk(from.index, false).map_err(say("Could not open the disk"))?;
     let end = used_end(from);
     let part = path.with_extension("partial");
     let result = (|| {
-        let mut f = BufWriter::new(File::create(&part).map_err(say("Could not create the image"))?);
+        let file = File::create(&part).map_err(say("Could not create the image"))?;
+        #[cfg(unix)]
+        crate::unix::give_to_user(&file);
+        let mut f = BufWriter::new(file);
         let io = |e: io::Error| format!("Could not write the image: {e}");
         f.write_all(MAGIC).map_err(io)?;
         for v in [1, from.sector as u32, (from.style == Style::Gpt) as u32] {
@@ -294,7 +228,7 @@ pub fn restore_image(path: &Path, to: &Disk, progress: Progress) -> Res<()> {
 pub fn write_iso(path: &Path, to: &Disk, progress: Progress) -> Res<()> {
     let len = fs::metadata(path).map_err(say("Could not read the file"))?.len();
     if to.system || len == 0 || len > to.size {
-        return Err("The file does not fit on this disk, or the disk is running Windows.".into());
+        return Err(format!("The file does not fit on this disk, or the disk is running {OS}."));
     }
     let mut f = File::open(path).map_err(say("Could not read the file"))?;
     let _locks = lock(to, whole(to))?;
@@ -323,7 +257,7 @@ pub fn write_iso(path: &Path, to: &Disk, progress: Progress) -> Res<()> {
 /// Overwrites `span` with zeros.
 pub fn wipe(d: &Disk, span: Span, progress: Progress) -> Res<()> {
     if d.system {
-        return Err("The disk running Windows cannot be wiped.".into());
+        return Err(format!("The disk running {OS} cannot be wiped."));
     }
     let _locks = lock(d, span)?;
     let raw = Raw::disk(d.index, true).map_err(say("Could not open the disk"))?;
@@ -418,6 +352,7 @@ pub fn speed_test(d: &Disk) -> Res<(f64, f64)> {
 
 /// Order and size of the copies that move `len` bytes from `from` to `to`.
 /// No copy overlaps its own source, so repeating the last one after a crash is always safe.
+#[cfg(any(windows, test))]
 fn move_plan(from: u64, to: u64, len: u64) -> impl Iterator<Item = Span> {
     let step = from.abs_diff(to).clamp(1, MIB);
     (0..len.div_ceil(step)).map(move |i| {
@@ -432,17 +367,20 @@ fn move_plan(from: u64, to: u64, len: u64) -> impl Iterator<Item = Span> {
 
 /// How many copies can share one journal entry. Together they never reach past the distance moved, so none of
 /// them overwrites what another one still has to read, and the whole group can be repeated after a crash.
+#[cfg(any(windows, test))]
 fn group(from: u64, to: u64) -> u64 {
     let step = from.abs_diff(to).clamp(1, MIB);
     (from.abs_diff(to).min(64 * MIB) / step).max(1)
 }
 
+#[cfg(windows)]
 pub struct Journal<'a> {
     /// Must be on another disk than the one being changed.
     pub path: &'a Path,
 }
 
 /// Moves a partition's data, then its table entry. Call again with the same arguments to resume.
+#[cfg(windows)]
 pub fn move_partition(d: &Disk, from: Span, to: u64, journal: Journal, progress: Progress) -> Res<()> {
     let tag = format!("{}|{}|{}|{}|{}|{to}", d.model, d.serial, d.size, from.start, from.len);
     let saved = fs::read_to_string(journal.path).unwrap_or_default();
@@ -506,14 +444,17 @@ pub fn move_partition(d: &Disk, from: Span, to: u64, journal: Journal, progress:
     Ok(())
 }
 
+#[cfg(windows)]
 fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
     let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
     let ok = unsafe { MoveFileExW(w(from).as_ptr(), w(to).as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Overwrites a file's contents, then deletes it.
-// shortcut: SSDs and files compressed or copied by Windows can keep old data, use a full disk wipe or secure erase for those.
+// shortcut: SSDs, and systems that compress or copy files, can keep old data, use a full disk wipe or secure erase for those.
 pub fn shred(path: &Path, progress: Progress) -> Res<()> {
     let mut f = fs::OpenOptions::new().write(true).open(path).map_err(say("Could not open the file"))?;
     let len = f.metadata().map_err(say("Could not read the file"))?.len();
@@ -524,9 +465,7 @@ pub fn shred(path: &Path, progress: Progress) -> Res<()> {
         }
         f.write_all(&zero[..n]).map_err(say("Could not overwrite the file"))?;
     }
-    if unsafe { FlushFileBuffers(f.as_raw_handle()) } == 0 {
-        return Err(format!("Could not overwrite the file: {}", io::Error::last_os_error()));
-    }
+    f.sync_all().map_err(say("Could not overwrite the file"))?;
     drop(f);
     fs::remove_file(path).map_err(say("Could not delete the file"))
 }

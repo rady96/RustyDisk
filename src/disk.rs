@@ -1,4 +1,5 @@
 //! Reads disks, partitions and volumes from Windows.
+pub use crate::model::*;
 use crate::{copy, layout::Span};
 use std::{ffi::c_void, io, mem, ptr};
 use windows_sys::Win32::{
@@ -6,6 +7,14 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{IO::DeviceIoControl, Ioctl::*},
 };
+
+pub const OS: &str = "Windows";
+/// File systems this system can make, and how long their names can be.
+pub const FORMATS: &[(&str, usize)] = &[("NTFS", 32), ("ReFS", 32), ("FAT32", 11), ("exFAT", 11)];
+
+pub fn name(index: u32) -> String {
+    format!("disk {index}")
+}
 
 pub struct Handle(pub HANDLE);
 impl Drop for Handle {
@@ -50,68 +59,6 @@ pub fn query(h: &Handle, code: u32, input: &[u8], out_bytes: usize) -> io::Resul
         }
         size *= 2;
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Style {
-    Mbr,
-    Gpt,
-    Raw,
-}
-
-#[derive(Clone, Debug)]
-pub struct Partition {
-    pub number: u32,
-    pub span: Span,
-    /// GPT type GUID, or the MBR type byte in `data1`.
-    pub kind: (u32, u16, u16, [u8; 8]),
-    pub name: String,
-    /// The partition old PCs start from. Always false on GPT disks.
-    pub active: bool,
-    pub vol: Option<Volume>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Disk {
-    pub index: u32,
-    pub model: String,
-    pub serial: String,
-    pub size: u64,
-    pub sector: u64,
-    pub style: Style,
-    pub usable: Span,
-    pub parts: Vec<Partition>,
-    /// The MBR container that holds logical partitions.
-    pub extended: Option<Span>,
-    /// Holds the running copy of Windows.
-    pub system: bool,
-}
-
-impl Disk {
-    pub fn spans(&self) -> Vec<Span> {
-        self.parts.iter().map(|p| p.span).collect()
-    }
-
-    /// Same hardware with the same partition table. Used to stop if a disk changed under us.
-    pub fn same_as(&self, o: &Disk) -> bool {
-        let key = |d: &Disk| d.parts.iter().map(|p| (p.number, p.span, p.kind)).collect::<Vec<_>>();
-        (self.index, &self.model, &self.serial, self.size, self.sector, self.style)
-            == (o.index, &o.model, &o.serial, o.size, o.sector, o.style)
-            && key(self) == key(o)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Volume {
-    /// `\\?\Volume{guid}\`
-    pub path: String,
-    pub mounts: Vec<String>,
-    pub label: String,
-    pub fs: String,
-    pub total: u64,
-    pub free: u64,
-    /// (disk index, place on that disk); more than one for spanned volumes.
-    pub extents: Vec<(u32, Span)>,
 }
 
 fn guid(g: &windows_sys::core::GUID) -> (u32, u16, u16, [u8; 8]) {

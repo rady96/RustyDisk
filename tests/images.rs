@@ -1,0 +1,217 @@
+//! Changes disk images the tests make themselves, never a real disk.
+//! Needs root: sudo -E cargo test --test images -- --ignored --test-threads=1
+#![cfg(unix)]
+use rustydisk::{
+    copy,
+    disk::{Disk, FORMATS, Style, can_make, name, part_path, snapshot},
+    layout::{MIB, Span},
+    ops::{Op, Queue, Step, preview},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const MAC: bool = cfg!(target_os = "macos");
+
+fn sh(cmd: &str) -> String {
+    let o = Command::new("sh").args(["-c", cmd]).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "{cmd}\n{text}");
+    text
+}
+
+struct Image {
+    file: PathBuf,
+    dev: String,
+    index: u32,
+}
+
+impl Image {
+    fn new(tag: &str, mb: u64) -> Image {
+        let file = std::env::temp_dir().join(format!("rustydisk-{}-{tag}.img", std::process::id()));
+        fs::File::create(&file).unwrap().set_len(mb * MIB).unwrap();
+        let f = file.display();
+        let dev = if MAC { sh(&format!("hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage {f}")) } else { sh(&format!("losetup -fP --show {f}")) };
+        let dev = dev.split_whitespace().next().unwrap().to_string();
+        let index = snapshot().unwrap().iter().map(|d| d.index).find(|i| format!("/dev/{}", name(*i)) == dev).expect("the image is listed");
+        Image { file, dev, index }
+    }
+    fn now(&self) -> Disk {
+        snapshot().unwrap().into_iter().find(|d| d.index == self.index).unwrap()
+    }
+    fn run(&self, op: Op) -> Result<(), String> {
+        let mut q = Queue::default();
+        q.add(&snapshot().unwrap(), Step { disk: self.index, op })?;
+        q.apply(&mut |_, _, _| true)
+    }
+    /// Mounts a partition, runs `f` inside it and unmounts it.
+    fn inside<R>(&self, number: u32, f: impl FnOnce(&Path) -> R) -> R {
+        let dir = PathBuf::from(format!("{}-{number}", self.file.display()));
+        fs::create_dir_all(&dir).unwrap();
+        let dev = part_path(self.index, number);
+        // An APFS partition holds a container, whose volume is what gets mounted.
+        let mac = format!("v=$(diskutil list {dev} | grep -o 'Container disk[0-9]*' | sed 's/Container //'); diskutil unmount force ${{v:-{dev}}}${{v:+s1}} >/dev/null 2>&1; diskutil mount -mountPoint {0} ${{v:-{dev}}}${{v:+s1}}", dir.display());
+        sh(&if MAC { mac } else { format!("mount {dev} {}", dir.display()) });
+        let r = f(&dir);
+        sh(&format!("sync; {} {}", if MAC { "diskutil unmount" } else { "umount" }, dir.display()));
+        let _ = fs::remove_dir(&dir);
+        r
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        let _ = Command::new(if MAC { "hdiutil" } else { "losetup" }).args([if MAC { "detach" } else { "-d" }, &self.dev]).output();
+        let _ = fs::remove_file(&self.file);
+    }
+}
+
+fn check(img: &Image) {
+    if MAC {
+        if img.now().style == Style::Gpt {
+            sh(&format!("diskutil verifyDisk {}", img.dev));
+        }
+    } else {
+        let out = sh(&format!("sfdisk --verify {} 2>&1", img.dev));
+        assert!(out.contains("No errors detected"), "{out}");
+    }
+    for p in img.now().parts {
+        let dev = part_path(img.index, p.number);
+        let fs = p.vol.map(|v| v.fs).unwrap_or_default();
+        match (fs.as_str(), MAC) {
+            ("FAT32", true) => sh(&format!("fsck_msdos -n {dev}")),
+            ("FAT32", false) => sh(&format!("fsck.fat -n {dev}")),
+            ("ext4", _) => sh(&format!("e2fsck -fn {dev}")),
+            ("exFAT", true) => sh(&format!("fsck_exfat -n {dev}")),
+            ("exFAT", false) => sh(&format!("fsck.exfat -n {dev}")),
+            ("btrfs", _) => sh(&format!("btrfs check {dev}")),
+            ("NTFS", _) => sh(&format!("ntfsfix -n {dev}")),
+            _ => String::new(),
+        };
+    }
+}
+
+fn scenario(style: Style) {
+    let img = Image::new(if style == Style::Gpt { "gpt" } else { "mbr" }, 700);
+    assert_eq!((img.now().style, img.now().parts.len(), img.now().system), (Style::Raw, 0, false));
+    img.run(Op::Init(style)).unwrap();
+    assert_eq!(img.now().style, style);
+
+    // One partition for each file system.
+    let kinds: Vec<&str> = FORMATS.iter().map(|f| f.0).filter(|f| can_make(f) && !(style == Style::Mbr && *f == "APFS")).take(if style == Style::Mbr { 4 } else { 9 }).collect();
+    println!("{style:?}: {kinds:?}");
+    let mut at = MIB;
+    for fs in &kinds {
+        let len = if matches!(*fs, "btrfs" | "APFS") { 200 } else { 100 } * MIB;
+        img.run(Op::Create { span: Span { start: at, len }, fs: fs.to_string(), label: "RUSTY".into(), letter: None }).unwrap_or_else(|e| panic!("{fs}: {e}"));
+        at += len;
+    }
+    let d = img.now();
+    let found: Vec<_> = d.parts.iter().map(|p| p.vol.as_ref().map_or(("", ""), |v| (v.fs.as_str(), v.label.as_str()))).collect();
+    assert_eq!(found, kinds.iter().map(|k| (*k, "RUSTY")).collect::<Vec<_>>());
+    check(&img);
+
+    // Every file system takes a file and gives it back.
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    for p in &d.parts {
+        img.inside(p.number, |dir| fs::write(dir.join("a.bin"), &data).unwrap());
+    }
+    let holds = |img: &Image, n: u32| img.inside(n, |dir| fs::read(dir.join("a.bin")).unwrap() == data);
+    assert!(d.parts.iter().all(|p| holds(&img, p.number)));
+
+    // A partition in use must stop every change to its disk.
+    let first = &d.parts[0];
+    img.inside(first.number, |dir| {
+        let _open = fs::File::open(dir.join("a.bin")).unwrap();
+        for op in [Op::Delete { at: first.span.start }, Op::Erase, Op::Wipe { at: None }] {
+            let e = img.run(op.clone()).unwrap_err();
+            println!("in use: {e}");
+        }
+        assert!(copy::write_iso(&dir.join("a.bin"), &img.now(), &mut |_, _| true).is_err());
+        assert_eq!(fs::read(dir.join("a.bin")).unwrap(), data);
+    });
+    assert!(img.now().same_as(&d));
+
+    // Clone and back up. The copies must hold the same files.
+    let copy_to = Image::new("copy", 800);
+    let ok = &mut |_, _| true;
+    copy::clone_disk(&img.now(), &copy_to.now(), ok).unwrap();
+    let file = img.file.with_extension("rdimg");
+    copy::save_image(&img.now(), &file, ok).unwrap();
+    for round in ["clone", "restore"] {
+        let c = copy_to.now();
+        assert_eq!((c.style, c.spans()), (style, d.spans()), "{round}");
+        check(&copy_to);
+        assert!(c.parts.iter().filter(|p| p.vol.as_ref().unwrap().fs != "btrfs").all(|p| holds(&copy_to, p.number)), "{round}");
+        if round == "clone" {
+            copy_to.run(Op::Erase).unwrap();
+            assert_eq!((copy_to.now().style, copy_to.now().parts.len()), (Style::Raw, 0));
+            copy::restore_image(&file, &copy_to.now(), ok).unwrap();
+        }
+    }
+    fs::remove_file(&file).unwrap();
+    drop(copy_to);
+
+    // Formatting, deleting and wiping one partition leaves the others alone.
+    let (one, two, last) = (&d.parts[0], &d.parts[1], d.parts.last().unwrap());
+    img.run(Op::Format { at: one.span.start, fs: "FAT32".into(), label: "NEW".into(), quick: true }).unwrap();
+    img.run(Op::Wipe { at: Some(two.span.start) }).unwrap();
+    let after = img.now();
+    assert_eq!(after.parts[0].vol.as_ref().map(|v| (v.fs.as_str(), v.label.as_str())), Some(("FAT32", "NEW")));
+    assert!(after.parts[1].vol.is_none());
+    assert!(holds(&img, last.number));
+    img.run(Op::Delete { at: two.span.start }).unwrap();
+    assert_eq!(img.now().parts.len(), d.parts.len() - 1);
+    // Its number is free again, and a new partition can use it.
+    img.run(Op::Create { span: two.span, fs: "exFAT".into(), label: String::new(), letter: None }).unwrap();
+    assert!(holds(&img, last.number));
+    check(&img);
+
+    // A file written as is ends up on the disk as is.
+    let iso = img.file.with_extension("iso");
+    fs::write(&iso, &data).unwrap();
+    copy::write_iso(&iso, &img.now(), ok).unwrap();
+    assert_eq!(fs::read(&img.dev).unwrap()[..data.len()], data);
+    fs::remove_file(&iso).unwrap();
+    img.run(Op::Wipe { at: None }).unwrap();
+    assert!(fs::read(&img.dev).unwrap().iter().all(|b| *b == 0));
+    assert!(copy::surface_test(&img.now(), ok).unwrap().is_empty());
+    assert!(copy::speed_test(&img.now()).unwrap().0 > 0.0);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn gpt() {
+    scenario(Style::Gpt);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn mbr() {
+    scenario(Style::Mbr);
+}
+
+#[test]
+#[ignore = "needs root"]
+fn the_running_system_is_protected() {
+    let all = snapshot().unwrap();
+    for d in &all {
+        println!("{} {:?} {} system={} {:?}", name(d.index), d.model, d.size, d.system, d.parts.iter().map(|p| (p.number, &p.name, p.vol.as_ref().map(|v| (&v.fs, &v.mounts)))).collect::<Vec<_>>());
+    }
+    let system: Vec<_> = all.iter().filter(|d| d.system).collect();
+    assert!(!system.is_empty());
+    for d in system {
+        for op in [Op::Erase, Op::Init(Style::Gpt), Op::Wipe { at: None }, Op::Delete { at: d.parts.first().map_or(0, |p| p.span.start) }] {
+            assert!(preview(&mut d.clone(), &op).is_err());
+        }
+        assert!(copy::wipe(d, Span { start: 0, len: MIB }, &mut |_, _| true).is_err());
+        // Even with the first check fooled, the system itself must refuse. Not something to try on your own computer.
+        if std::env::var_os("CI").is_none() {
+            continue;
+        }
+        let fooled = Disk { system: false, ..(*d).clone() };
+        println!("refused: {}", copy::lock(&fooled, Span { start: 0, len: d.size }).err().expect("the running system must not be unmounted"));
+    }
+}

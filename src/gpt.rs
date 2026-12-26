@@ -44,6 +44,14 @@ pub fn entries_len(header: &[u8]) -> Result<usize, String> {
     if count == 0 || count > 1024 || size != 128 { Err(bad()) } else { Ok(count * size) }
 }
 
+/// Recomputes both checksums of a header whose entries changed.
+pub(crate) fn seal(header: &mut [u8], entries: &[u8]) {
+    header[88..92].copy_from_slice(&crc32(entries).to_le_bytes());
+    header[16..20].fill(0);
+    let c = crc32(&header[..92]);
+    header[16..20].copy_from_slice(&c.to_le_bytes());
+}
+
 /// Fits header and entries to `sectors`. Returns (primary, backup, first sector of the backup entries).
 /// `new_ids` replaces the disk and partition ids, because Windows refuses two disks with the same id.
 pub fn refit(header: &[u8], entries: &mut [u8], sectors: u64, sector: usize, mut new_ids: Option<&mut dyn FnMut() -> [u8; 16]>) -> Result<(Vec<u8>, Vec<u8>, u64), String> {
