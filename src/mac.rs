@@ -120,7 +120,9 @@ pub fn disks() -> io::Result<Vec<Found>> {
     let system = system_disks(&apfs);
     let mut names: Vec<String> = fs::read_dir("/dev")?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("disk")).collect();
     names.sort();
-    let info = |dev: &str| tool("Could not read a disk", "diskutil", &["info", "-plist", dev]);
+    // One call for every partition, because asking about each one takes diskutil over a second.
+    let list = tool("Could not list the disks", "diskutil", &["list", "-plist"]).map_err(io::Error::other)?;
+    let about = |dev: &str| list.split("<key>DeviceIdentifier</key>").skip(1).find(|s| s.trim_start().starts_with(&format!("<string>{dev}</string>"))).unwrap_or("");
     let mut out = Vec::new();
     for n in names.iter().filter(|n| n[4..].bytes().all(|b| b.is_ascii_digit())) {
         let Some(index) = whole(n) else { continue };
@@ -128,26 +130,21 @@ pub fn disks() -> io::Result<Vec<Found>> {
             continue;
         }
         // A disk can be unplugged between listing and asking.
-        let Ok(i) = info(n) else { continue };
+        let Ok(i) = tool("Could not read a disk", "diskutil", &["info", "-plist", n]) else { continue };
         if value(&i, "WritableMedia") != Some("true") {
             continue;
         }
         let mut vols = HashMap::new();
         for p in names.iter().filter(|p| whole(p) == Some(index)) {
-            let at = p.strip_prefix(&format!("{n}s")).map_or(Some(0), |s| s.parse().ok());
-            let (Some(at), Ok(i)) = (at, info(p)) else { continue };
-            if let Some(c) = apfs.iter().find(|c| c.stores.contains(p)) {
-                vols.insert(at, Volume { path: format!("/dev/{p}"), mounts: vec![], label: c.label.clone(), fs: "APFS".into(), total: c.total, free: c.free, extents: vec![] });
-                continue;
-            }
-            let kind = text(&i, "FilesystemType");
-            if kind.is_empty() {
-                continue;
-            }
-            let fs = match kind.as_str() { "msdos" => "FAT32", "exfat" => "exFAT", "hfs" => "HFS+", "ntfs" => "NTFS", "apfs" => "APFS", k => k };
-            let mount = text(&i, "MountPoint");
-            let (total, free) = if mount.is_empty() { (0, 0) } else { space(&mount) };
-            vols.insert(at, Volume { path: format!("/dev/{p}"), mounts: if mount.is_empty() { vec![] } else { vec![mount] }, label: text(&i, "VolumeName"), fs: fs.into(), total, free, extents: vec![] });
+            let Some(at) = p.strip_prefix(&format!("{n}s")).map_or(Some(0), |s| s.parse().ok()) else { continue };
+            let v = if let Some(c) = apfs.iter().find(|c| c.stores.contains(p)) {
+                Volume { path: format!("/dev/{p}"), mounts: vec![], label: c.label.clone(), fs: "APFS".into(), total: c.total, free: c.free, extents: vec![] }
+            } else {
+                let mount = text(about(p), "MountPoint");
+                let (total, free) = if mount.is_empty() { (0, 0) } else { space(&mount) };
+                Volume { path: format!("/dev/{p}"), mounts: if mount.is_empty() { vec![] } else { vec![mount] }, label: text(about(p), "VolumeName"), fs: String::new(), total, free, extents: vec![] }
+            };
+            vols.insert(at, v);
         }
         out.push(Found {
             index, model: text(&i, "MediaName"), serial: text(&i, "DiskUUID"), size: number(&i, "Size"), sector: number(&i, "DeviceBlockSize").max(512), vols,

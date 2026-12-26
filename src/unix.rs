@@ -10,6 +10,7 @@ use crate::{
     copy::{self, Progress, Res, as_bytes, buffer, say},
     layout::{MIB, Span},
     ops::{BASIC, Op, find},
+    recover::boot_sector,
     table::{self, Edit, Kind},
 };
 use std::{
@@ -34,7 +35,8 @@ pub(crate) struct Found {
     pub size: u64,
     pub sector: u64,
     pub system: bool,
-    /// By partition number. 0 is a file system that fills the disk without a partition table.
+    /// By partition number. 0 is a file system that fills the disk without a partition table. Without a file
+    /// system name, it is looked up on the disk.
     pub vols: HashMap<u32, Volume>,
 }
 
@@ -117,14 +119,21 @@ fn read_table(f: &Found) -> io::Result<table::Table> {
     })
 }
 
-/// macOS keeps naming a file system after it was wiped, so check that something is really there.
-fn blank(index: u32, at: u64) -> bool {
-    if cfg!(target_os = "linux") {
-        return false;
+/// Names the file system at `at`. macOS keeps naming one after it was wiped, and takes seconds to do so, so there
+/// the disk itself is asked.
+fn look(index: u32, at: u64, mut v: Volume) -> Option<Volume> {
+    if v.fs.is_empty() {
+        let mut page = buffer();
+        let b = &mut as_bytes(&mut page)[..4096];
+        Raw::disk(index, false).and_then(|r| r.read(at, b)).ok()?;
+        v.fs = match boot_sector(b) {
+            Some((fs, _)) => fs,
+            None if matches!(&b[1024..1026], b"H+" | b"HX") => "HFS+",
+            None if b[510..512] == [0x55, 0xAA] && &b[54..57] == b"FAT" => "FAT16",
+            None => return None,
+        }.into();
     }
-    let mut page = buffer();
-    let b = &mut as_bytes(&mut page)[..4096];
-    Raw::disk(index, false).and_then(|r| r.read(at, b)).is_ok() && b.iter().all(|x| *x == 0)
+    Some(v)
 }
 
 pub fn snapshot() -> io::Result<Vec<Disk>> {
@@ -140,14 +149,14 @@ pub fn snapshot() -> io::Result<Vec<Disk>> {
         match read_table(&f) {
             Err(e) => fill(&format!("Cannot be read: {e}"), None),
             Ok(t) if t.style == Style::Raw => {
-                if let Some(v) = f.vols.remove(&0).filter(|_| !blank(f.index, 0)) {
+                if let Some(v) = f.vols.remove(&0).and_then(|v| look(f.index, 0, v)) {
                     fill("", Some(v));
                 }
             }
             Ok(t) => {
                 (d.style, d.usable, d.extended, d.parts) = (t.style, t.usable, t.extended, t.parts);
                 for p in &mut d.parts {
-                    p.vol = f.vols.remove(&p.number).filter(|_| !blank(f.index, p.span.start));
+                    p.vol = f.vols.remove(&p.number).and_then(|v| look(f.index, p.span.start, v));
                 }
             }
         }

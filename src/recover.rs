@@ -17,7 +17,7 @@ fn n64(b: &[u8], o: usize) -> Option<u64> {
 }
 
 /// File system and size in bytes, if this is a boot sector.
-fn boot_sector(b: &[u8]) -> Option<(&'static str, u64)> {
+pub(crate) fn boot_sector(b: &[u8]) -> Option<(&'static str, u64)> {
     if b.get(510..512)? != [0x55, 0xAA] {
         return None;
     }

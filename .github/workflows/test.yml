@@ -35,6 +35,9 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq exfatprogs btrfs-progs ntfs-3g dosfstools xvfb xdotool imagemagick libgl1-mesa-dri libxkbcommon-x11-0
+      - if: runner.os == 'macOS' && matrix.part == 'gpt'
+        name: Apple's tool for new ids
+        run: man apfs.util | col -b | head -60 || true; ls /System/Library/Filesystems/apfs.fs/Contents/Resources/; /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util || true
       - if: matrix.part != 'app'
         timeout-minutes: 12
         run: cargo test --locked --test images --config "target.'cfg(unix)'.runner='sudo env CI=1 RUSTYDISK_TRACE=1'" -- --ignored --test-threads=1 --nocapture ${{ matrix.part }} the_running
@@ -52,6 +55,3 @@ jobs:
       - if: matrix.part == 'app' && !cancelled()
         name: The download can be built
         run: bash .github/package.sh 0.0.0
-      - if: runner.os == 'macOS' && matrix.part == 'gpt' && !cancelled()
-        name: Apple's tool for new ids
-        run: man apfs.util | col -b | head -60 || true; ls /System/Library/Filesystems/apfs.fs/Contents/Resources/; /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util || true
