@@ -23,6 +23,8 @@ use std::{
 
 type Res<T> = Result<T, String>;
 
+/// macOS mounts everything again by itself. Linux leaves that to the person.
+const UNMOUNTS: &str = if cfg!(target_os = "macos") { "Everything on the disks involved is unmounted while this runs." } else { "Everything on the disks involved is unmounted first. Open it again in your file manager afterwards." };
 const PAGES: [(&str, &str); 4] = [("Disks", icon::HARD_DRIVE), ("Health", icon::HEARTBEAT), ("Recover", icon::CLOCK_COUNTER_CLOCKWISE), ("Clean up", icon::BROOM)];
 
 struct Theme {
@@ -298,7 +300,7 @@ impl App {
     fn apply(&mut self) {
         let list = self.queue.steps.iter().map(Step::describe).collect::<Vec<_>>().join("\n");
         let loses = self.queue.steps.iter().any(|s| !matches!(s.op, Op::Create { .. } | Op::Init(_)));
-        let note = format!("{list}{}\n\nEverything on the disks involved is unmounted while this runs.", if loses { "\n\nThe files on what is erased, deleted or formatted will be lost for good." } else { "" });
+        let note = format!("{list}{}\n\n{UNMOUNTS}", if loses { "\n\nThe files on what is erased, deleted or formatted will be lost for good." } else { "" });
         self.ask("Apply these changes?", note, vec![], "Confirm", |a, _| {
             let mut queue = a.queue.clone();
             a.start("Applying", false, move |m| {
@@ -355,7 +357,7 @@ impl App {
             (Act::Backup, Some(Pick::Disk(i))) => {
                 let Some(d) = get(i) else { return };
                 let to = home().join("backup.rdimg").display().to_string();
-                self.ask("Back up to a file", "Save it on a different disk. The disk is unmounted while this runs.", vec![Field::File("Save as", to, Browse::Save)], "Back up", move |a, v| {
+                self.ask("Back up to a file", format!("Save it on a different disk. {UNMOUNTS}"), vec![Field::File("Save as", to, Browse::Save)], "Back up", move |a, v| {
                     let path = PathBuf::from(&v[0]);
                     if disk::disks_of(&path).contains(&d.index) {
                         return a.error("Save the backup on a different disk.");
@@ -873,7 +875,7 @@ impl App {
         }
         let (mut go, mut close) = (false, false);
         let fresh = std::mem::take(&mut ask.fresh);
-        let shown = egui::Modal::new(egui::Id::unique("ask")).frame(egui::Frame::window(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
+        let shown = egui::Modal::new(egui::Id::unique(("ask", &ask.title, &ask.note))).frame(egui::Frame::window(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
             let t = theme(ui);
             ui.set_width(440.0);
             ui.label(RichText::new(&ask.title).size(19.0).color(t.text));

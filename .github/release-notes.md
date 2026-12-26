@@ -7,7 +7,7 @@ RustyDisk now runs on Mac and Linux too. Download the file for your system below
 - **Mac and Linux versions:** see, create, delete, format and erase partitions, set up disks, clone, back up and restore, write ISOs, test disks, recover files and clean up. They cannot resize or move partitions yet, and nobody has tried them on a real desktop yet, so please [report](https://github.com/rady96/RustyDisk/issues) what does not work.
 - `--help` and `--version`.
 - The Windows program now shows its name, version and source in its properties.
-- Restoring a backup refuses to overwrite the disk that the backup is on.
+- A **Buy me a coffee** button, if you want to support the project.
 
 **Opening it**
 - **Windows:** Windows may say the publisher is unknown, because the program is not signed. Some antivirus programs, including Microsoft Defender, flagged version 0.1.0.
