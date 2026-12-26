@@ -837,7 +837,7 @@ impl App {
         }
         let (mut go, mut close) = (false, false);
         let fresh = std::mem::take(&mut ask.fresh);
-        let shown = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
+        let shown = egui::Modal::new(egui::Id::unique("ask")).frame(egui::Frame::window(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
             let t = theme(ui);
             ui.set_width(440.0);
             ui.label(RichText::new(&ask.title).size(19.0).color(t.text));

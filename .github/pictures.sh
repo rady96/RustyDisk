@@ -37,7 +37,7 @@ for look in light dark; do
   dark=(); [ $look = dark ] && dark=(RUSTYDISK_DARK=1)
   sudo env DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1 "${dark[@]}" "$app" > "pictures/log-$look.txt" 2>&1 &
   sleep 8
-  xdotool search --name RustyDisk windowmove 0 0 windowsize 1080 680
+  xdotool search --name RustyDisk windowmove 0 0 windowsize 1080 680 windowfocus
   shot "$look-disks"
   click 90 80;  shot "$look-health"
   click 90 124; shot "$look-recover"
