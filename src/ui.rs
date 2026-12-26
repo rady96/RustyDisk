@@ -4,9 +4,11 @@ use crate::{
     draw::{self, Look, px},
 };
 use rustydisk::{
+    COFFEE,
     copy,
     disk::{Disk, Style, snapshot, wide},
     files,
+    glass::HEIGHT,
     layout::{MIB, Span, gaps, human},
     apply::{guard, unfinished},
     ops::{Op, Queue, Step},
@@ -44,7 +46,7 @@ enum Pick {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
-    None, Page(usize), Refresh, Select(Pick), Scroll(i32), Undo, Apply, Cancel,
+    None, Page(usize), Coffee, Refresh, Select(Pick), Scroll(i32), Undo, Apply, Cancel,
     New, Resize, Split, Move, Format, Letter, Delete, Wipe, Active, Check, ToNtfs,
     SetUp, Erase, Clone, Backup, Restore, Iso, ToGpt, NewVirtual, Attach, Detach,
     Health, Speed, Surface, Optimize, Weekly, BitStatus, BitOn, BitOff,
@@ -61,6 +63,7 @@ fn icon(act: Act) -> u16 {
         Act::Page(2) => 0xE81C,
         Act::Page(3) | Act::Junk | Act::Format => 0xEA99,
         Act::Page(_) => 0xE7E8,
+        Act::Coffee => 0xEC32,
         Act::Refresh => 0xE72C,
         Act::Scroll(-1) => 0xE70E,
         Act::Scroll(_) => 0xE70D,
@@ -290,6 +293,10 @@ fn view(a: &App, width: i32, height: i32) -> (Vec<Spec>, Option<[i32; 4]>) {
     for (i, name) in PAGES.iter().enumerate() {
         add(&mut out, Look::Tab, name, Act::Page(i), [px(12), px(16) + i as i32 * px(44), px(SIDE - 24), px(40)], !busy);
         out.last_mut().unwrap().selected = a.page == i;
+    }
+    // The recovery system has no web browser.
+    if !tools::in_rescue() {
+        add(&mut out, Look::Glass, "Buy me a coffee", Act::Coffee, [px(12), height - px(HEIGHT + 12), px(SIDE - 24), px(HEIGHT)], true);
     }
     add(&mut out, Look::Head, PAGES[a.page], Act::None, [pad, px(16), px(240), px(36)], true);
     // Room for the words, the icon and the edges.
@@ -530,7 +537,7 @@ fn render() {
             if i == controls.len() {
                 let style = if label { draw::SS_OWNERDRAW } else { WS_TABSTOP | BS_OWNERDRAW as u32 };
                 // Arrow keys stay within the menu, or within the page.
-                let group = if i == 0 || i == PAGES.len() { WS_GROUP } else { 0 };
+                let group = if i == 0 || i == PAGES.len() || i == PAGES.len() + 1 { WS_GROUP } else { 0 };
                 let c = dialog::child(hwnd, if label { "STATIC" } else { "BUTTON" }, "", style | group, s.at, FIRST_ID + i as i32);
                 if !label {
                     draw::track_hover(c);
@@ -638,6 +645,12 @@ fn act(what: Act) {
     }
     match (what, pick) {
         (Act::None, _) => {}
+        (Act::Coffee, _) => {
+            // Through Explorer, so the browser does not get this program's administrator rights.
+            if std::process::Command::new(tools::windows_dir().join("explorer.exe")).arg(COFFEE).spawn().is_err() {
+                message(hwnd, &format!("Could not open your browser. The address is {COFFEE}"), true);
+            }
+        }
         (Act::Page(p), _) => {
             with(|a| {
                 a.page = p;

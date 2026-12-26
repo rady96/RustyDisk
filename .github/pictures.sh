@@ -47,7 +47,8 @@ for look in light dark; do
   click 90 36; click 560 130; shot "$look-picked"
   if [ $look = light ]; then
     # Add a partition the way a person would, then check that it is really there.
-    click 966 107; click 250 410; shot flow-1-new
+    row=$((116 + 98 * (2 + $(lsblk -dno TYPE | grep -c disk)))) # the buttons are below the last disk
+    click 966 107; click 250 $row; shot flow-1-new
     xdotool key Return; shot flow-2-added
     click 1010 575; shot flow-3-confirm
     xdotool key shift+Tab; xdotool key Return; sleep 6; shot flow-4-done

@@ -1,6 +1,10 @@
+/// Where people can support the project.
+pub const COFFEE: &str = "https://buymeacoffee.com/hiveledger";
+
 pub mod copy;
 pub mod fat32;
 pub mod files;
+pub mod glass;
 pub mod gpt;
 pub mod layout;
 pub mod model;

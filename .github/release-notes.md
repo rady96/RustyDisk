@@ -1,8 +1,18 @@
-The first version of RustyDisk, for 64-bit Windows 10 and 11. Download the `.exe` below and open it. There is nothing to install.
+RustyDisk now runs on Mac and Linux too. Download the file for your system below. There is nothing to install.
 
 > [!WARNING]
-> **Early version.** Changing disks has only been tested on small virtual disks. Back up first, and do not use it on a disk you cannot afford to lose.
+> **Early version.** Changing disks has only been tested on small virtual disks and disk images. Back up first, and do not use it on a disk you cannot afford to lose.
 
-- Windows may say the publisher is unknown, because the program is not signed. To check that your file was built by GitHub from this source, run `gh attestation verify <file> --repo rady96/RustyDisk`.
-- RustyDisk asks for administrator rights, which Windows requires for changing disks.
-- **Make rescue USB does not give you a usable USB yet.** RustyDisk opens from it, but did not respond to clicks on the one PC tried.
+**New**
+- **Mac and Linux versions:** see, create, delete, format and erase partitions, set up disks, clone, back up and restore, write ISOs, test disks, recover files and clean up. They cannot resize or move partitions yet, and nobody has tried them on a real desktop yet, so please [report](https://github.com/rady96/RustyDisk/issues) what does not work.
+- `--help` and `--version`.
+- The Windows program now shows its name, version and source in its properties.
+- Restoring a backup refuses to overwrite the disk that the backup is on.
+
+**Opening it**
+- **Windows:** Windows may say the publisher is unknown, because the program is not signed. Some antivirus programs, including Microsoft Defender, flagged version 0.1.0.
+- **Mac:** macOS blocks it the first time. Allow it under **System Settings > Privacy & Security > Open Anyway**.
+- **Linux:** unpack it and run `./rustydisk`. It needs `pkexec` and, on X11, `libxkbcommon-x11`.
+- To check that GitHub built your file from this source, run `gh attestation verify <file> --repo rady96/RustyDisk`.
+
+**Known:** on Windows, **Make rescue USB** does not give you a usable USB yet. RustyDisk opens from it, but did not respond to clicks on the one PC tried.

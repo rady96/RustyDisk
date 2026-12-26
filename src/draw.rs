@@ -20,6 +20,7 @@ pub enum Look {
     Button,
     Primary,
     Danger,
+    Glass,
     Head,
     Title,
     Text,
@@ -195,6 +196,21 @@ fn round(dc: HDC, r: &RECT, radius: i32, inside: Option<(COLORREF, i32)>, line: 
     }
 }
 
+/// Puts the glass button over the menu's colour.
+fn glass(dc: HDC, r: &RECT, hot: bool, pressed: bool, t: &Theme) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let under = argb(t.panel);
+    let pixels: Vec<u32> = rustydisk::glass::pill(w as usize, h as usize, DPI.get() as f32 / 96.0, t.dark, hot, pressed).iter().map(|c| {
+        [(c[0], 16), (c[1], 8), (c[2], 0)].iter().fold(0, |all, (v, at)| all | (*v as u32 + (under >> at & 0xFF) * (255 - c[3] as u32) / 255).min(255) << at)
+    }).collect();
+    unsafe {
+        let mut info: BITMAPINFO = mem::zeroed();
+        // Below zero means the first row is the top one.
+        info.bmiHeader = BITMAPINFOHEADER { biSize: mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..info.bmiHeader };
+        SetDIBitsToDevice(dc, r.left, r.top, w as u32, h as u32, 0, 0, 0, h as u32, pixels.as_ptr() as *const _, &info, DIB_RGB_COLORS);
+    }
+}
+
 pub fn text_of(hwnd: HWND) -> String {
     unsafe {
         let mut b = vec![0u16; GetWindowTextLengthW(hwnd) as usize + 1];
@@ -208,7 +224,7 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
     use Look::*;
     let t = THEME.get();
     let data = unsafe { GetWindowLongPtrW(d.hwndItem, GWLP_USERDATA) };
-    let look = [Tab, Disk, Part, Gap, Tool, Button, Primary, Danger, Head, Title, Text, Bar][(data & 0xFF) as usize % 12];
+    let look = [Tab, Disk, Part, Gap, Tool, Button, Primary, Danger, Glass, Head, Title, Text, Bar][(data & 0xFF) as usize % 13];
     let (selected, full, glyph) = (data >> 8 & 1 == 1, (data >> 16 & 0xFF) as i32, (data >> 32) as u16);
     let label = look.is_label();
     let (pressed, off) = (d.itemState & ODS_SELECTED != 0, !label && d.itemState & ODS_DISABLED != 0);
@@ -220,14 +236,14 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
         let dc = CreateCompatibleDC(d.hDC);
         let bmp = CreateCompatibleBitmap(d.hDC, width, r.bottom);
         let old = SelectObject(dc, bmp as _);
-        fill(dc, &r, if look == Tab { t.panel } else { t.back });
+        fill(dc, &r, if matches!(look, Tab | Glass) { t.panel } else { t.back });
         let card = if hot || selected { t.raised } else { t.panel };
         let button = if hot { t.line } else { t.raised };
         let (inside, ink) = match look {
             Tab => ((selected || hot).then_some(t.raised), if selected || hot { t.text } else { t.muted }),
             Disk | Part | Tool => (Some(card), t.text),
             Gap => (hot.then_some(t.raised), t.muted),
-            Button => (Some(button), t.text),
+            Button | Glass => (Some(button), t.text),
             Danger if selected => (Some(t.danger), t.back),
             Danger => (Some(button), t.danger),
             Primary => (Some(t.accent), t.on_accent),
@@ -236,7 +252,15 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
         };
         let framed = matches!(look, Disk | Part | Gap | Tool);
         let radius = px(if framed { 8 } else { 6 });
-        if !label {
+        // High contrast themes use one colour behind everything, and get a plain button.
+        let glassy = look == Glass && t.back != t.panel;
+        if glassy {
+            glass(dc, &r, hot, pressed, &t);
+            if focus {
+                let g = px(4);
+                round(dc, &RECT { left: r.left + g, top: r.top + g - px(1), right: r.right - g, bottom: r.bottom - g - px(1) }, px(99), None, Some((t.text, px(2), false)));
+            }
+        } else if !label {
             round(dc, &r, radius, inside.map(|c| (c, width)), framed.then_some((if look == Gap { t.muted } else { t.line }, 1, look == Gap)));
             if framed && selected {
                 round(dc, &r, radius, None, Some((t.accent, px(2), false)));
@@ -268,14 +292,15 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
         let text = text_of(d.hwndItem);
         let lines: Vec<&str> = text.lines().collect();
         let line = px(if look == Head { 32 } else { 20 });
+        let bottom = if glassy { bottom - px(4) } else { bottom };
         let mut y = r.top + ((bottom - r.top - line * lines.len() as i32) / 2).max(0) + pressed as i32 * px(1);
         let big = matches!(look, Disk | Tool);
         let fonts = FONTS.get();
         let size = px(if big { 20 } else { 16 });
         let mut left = r.left + match look { Tab | Tool | Disk => px(14), Part | Gap => px(10), _ => 0 };
-        if matches!(look, Button | Primary | Danger) {
+        if matches!(look, Button | Primary | Danger | Glass) {
             // Icon and words are centred as one.
-            SelectObject(dc, fonts[(look == Primary || selected) as usize] as _);
+            SelectObject(dc, fonts[(matches!(look, Primary | Glass) || selected) as usize] as _);
             let (w, mut n) = (wide(&text), mem::zeroed::<SIZE>());
             GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut n);
             left += ((width - n.cx - if glyph > 0 { size + px(8) } else { 0 }) / 2).max(px(6));
@@ -289,7 +314,7 @@ pub fn draw_item(d: &DRAWITEMSTRUCT) {
             left += size + px(if big || look == Tab { 12 } else { 8 });
         }
         for (i, l) in lines.iter().enumerate() {
-            let strong = matches!(look, Title | Primary) || (i == 0 && framed) || (selected && matches!(look, Tab | Danger));
+            let strong = matches!(look, Title | Primary | Glass) || (i == 0 && framed) || (selected && matches!(look, Tab | Danger));
             SelectObject(dc, fonts[if look == Head { 2 } else { strong as usize }] as _);
             // Beside an error mark, the words themselves stay easy to read.
             let ink = if look == Text && selected { t.text } else { ink };

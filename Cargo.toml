@@ -1,8 +1,9 @@
 [package]
 name = "rustydisk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/rady96/RustyDisk"
 description = "Free, open source disk manager for Windows, macOS and Linux"
 
 [[bin]]

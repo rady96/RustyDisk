@@ -2,9 +2,10 @@
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2};
 use egui_phosphor::regular as icon;
 use rustydisk::{
+    COFFEE,
     copy,
     disk::{self, Disk, FORMATS, OS, Style, can_make, name, snapshot},
-    files,
+    files, glass,
     layout::{MIB, Span, gaps, human},
     ops::{Op, Queue, Step},
     recover::{self, Deleted},
@@ -545,6 +546,33 @@ fn button(ui: &mut Ui, glyph: &str, text: &str, fill: Color32, ink: Color32) -> 
     ui.add(egui::Button::new(RichText::new(format!("{glyph}  {text}")).color(ink)).fill(fill).min_size(vec2(0.0, 34.0))).clicked()
 }
 
+fn glass_button(ui: &mut Ui, glyph: &str, text: &str) -> bool {
+    let t = theme(ui);
+    let dark = ui.visuals().dark_mode;
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), glass::HEIGHT as f32), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), text));
+    let scale = ui.ctx().pixels_per_point();
+    let size = [(rect.width() * scale).round() as usize, (rect.height() * scale).round() as usize];
+    let look = (size, dark, r.hovered(), r.is_pointer_button_down_on());
+    // Drawn once for each look, then kept.
+    let id = egui::Id::unique(("glass", look));
+    let kept = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let picture = kept.unwrap_or_else(|| {
+        let pixels = glass::pill(size[0], size[1], scale, dark, look.2, look.3).iter().map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
+        let h = ui.ctx().load_texture("glass", egui::ColorImage::new(size, pixels), egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, h.clone()));
+        h
+    });
+    ui.painter().image(picture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    // The shadow leaves more room below the glass than above it.
+    let body = rect.shrink(4.0).translate(vec2(0.0, -1.0));
+    if r.has_focus() {
+        ui.painter().rect_stroke(body, 18, Stroke::new(2.0, t.text), StrokeKind::Inside);
+    }
+    ui.painter().text(body.center(), Align2::CENTER_CENTER, format!("{glyph}  {text}"), FontId::proportional(14.0), t.text);
+    r.clicked()
+}
+
 /// Shares `room` between items by size, but gives each at least `least`.
 fn widths(items: &[(Span, bool)], room: f32, least: f32) -> Vec<f32> {
     let least = least.min(room / items.len().max(1) as f32).max(1.0);
@@ -637,6 +665,14 @@ impl App {
                 self.go(i);
             }
         }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            if glass_button(ui, icon::COFFEE, "Buy me a coffee") {
+                let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                if disk::user_command(program).arg(COFFEE).spawn().is_err() {
+                    self.message("Could not open your browser", format!("The address is {COFFEE}"));
+                }
+            }
+        });
     }
 
     fn head(&mut self, ui: &mut Ui) {

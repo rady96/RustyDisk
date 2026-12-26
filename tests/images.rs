@@ -52,7 +52,8 @@ impl Image {
         fs::create_dir_all(&dir).unwrap();
         let dev = part_path(self.index, number);
         // An APFS partition holds a container, whose volume is what gets mounted.
-        let mac = format!("v=$(diskutil list {dev} | grep -o 'Container disk[0-9]*' | sed 's/Container //'); diskutil unmount force ${{v:-{dev}}}${{v:+s1}} >/dev/null 2>&1; diskutil mount -mountPoint {0} ${{v:-{dev}}}${{v:+s1}}", dir.display());
+        // macOS mounts new volumes by itself, which can get in between, so check that ours is where it should be.
+        let mac = format!("d={}; for i in 1 2 3 4 5; do v=$(diskutil list {dev} | grep -o 'Container disk[0-9]*' | sed 's/Container //'); p=${{v:-{dev}}}${{v:+s1}}; diskutil unmount force $p; diskutil mount -mountPoint $d $p; [ $(stat -f %d $d) != $(stat -f %d $d/..) ] && exit 0; sleep 1; done; diskutil list; mount; exit 1", dir.display());
         sh(&if MAC { mac } else { format!("mount {dev} {}", dir.display()) });
         let r = f(&dir);
         sh(&format!("sync; {} {}", if MAC { "diskutil unmount" } else { "umount" }, dir.display()));
@@ -119,7 +120,7 @@ fn scenario(style: Style) {
     for p in &d.parts {
         img.inside(p.number, |dir| fs::write(dir.join("a.bin"), &data).unwrap());
     }
-    let holds = |img: &Image, n: u32| img.inside(n, |dir| fs::read(dir.join("a.bin")).unwrap() == data);
+    let holds = |img: &Image, n: u32| img.inside(n, |dir| fs::read(dir.join("a.bin")).unwrap_or_else(|e| panic!("partition {n}: {e}\n{}", sh(&format!("ls -la {0}; df {0}; mount; {1}", dir.display(), if MAC { "diskutil list" } else { "lsblk" })))) == data);
     assert!(d.parts.iter().all(|p| holds(&img, p.number)));
 
     // A partition in use must stop every change to its disk.
@@ -205,7 +206,9 @@ fn the_running_system_is_protected() {
     }
     let system: Vec<_> = all.iter().filter(|d| d.system).collect();
     assert!(!system.is_empty());
-    if !MAC {
+    // LVM, encryption and snapshots put "/" on a device of their own, on top of the partitions.
+    let layered = !MAC && std::fs::read_dir(format!("/sys/dev/block/{}/slaves", sh("findmnt -no MAJ:MIN /").trim())).is_ok_and(|mut s| s.next().is_some());
+    if !MAC && !layered {
         assert!(system.iter().any(|d| d.parts.iter().any(|p| p.vol.as_ref().is_some_and(|v| v.mounts.iter().any(|m| m == "/")))), "the main partition must be recognised");
     }
     for d in system {
