@@ -183,6 +183,8 @@ pub fn rescan(index: u32) {
 pub fn format(index: u32, number: u32, fs: &str, label: &str) -> Res<()> {
     let kind = match fs { "HFS+" => "JHFS+", "exFAT" => "ExFAT", f => f };
     let label = if label.is_empty() { "Untitled" } else { label };
+    let upper = label.to_uppercase();
+    let label = if fs == "FAT32" { &upper } else { label };
     tool("Could not format it", "diskutil", &["eraseVolume", kind, label, &part_path(index, number)]).map(|_| ())
 }
 

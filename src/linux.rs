@@ -96,10 +96,15 @@ fn unescape(s: &str, mark: &str, base: u32) -> String {
 fn mounts() -> io::Result<Vec<(String, String)>> {
     let kernel_name = |dev: &str| fs::canonicalize(unescape(dev, "\\", 8)).ok()?.strip_prefix("/dev").ok().map(|p| p.to_string_lossy().replace('/', "!"));
     let mut out = Vec::new();
-    for l in fs::read_to_string("/proc/self/mounts")?.lines().filter(|l| l.starts_with("/dev/")) {
-        let mut f = l.split(' ');
-        if let (Some(dev), Some(at)) = (f.next().and_then(kernel_name), f.next()) {
-            out.push((dev, unescape(at, "\\", 8)));
+    for l in fs::read_to_string("/proc/self/mountinfo")?.lines() {
+        // "36 35 8:1 / /mnt rw - ext4 /dev/sda1 rw". The number is the truth, because the name can be a made-up
+        // one such as /dev/root. Only btrfs hides its number, and then the name is right.
+        let Some((first, last)) = l.split_once(" - ") else { continue };
+        let (f, dev): (Vec<_>, _) = (first.split(' ').collect(), last.split(' ').nth(1).unwrap_or_default());
+        let (Some(number), Some(at)) = (f.get(2), f.get(4)) else { continue };
+        let by_number = fs::read_link(format!("/sys/dev/block/{number}")).ok().and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
+        if let Some(k) = by_number.or_else(|| kernel_name(dev).filter(|_| dev.starts_with("/dev/"))) {
+            out.push((k, unescape(at, "\\", 8)));
         }
     }
     for l in fs::read_to_string("/proc/swaps").unwrap_or_default().lines().skip(1) {

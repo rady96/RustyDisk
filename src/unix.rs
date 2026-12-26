@@ -24,7 +24,6 @@ use std::{
 };
 
 const LINUX: Kind = (0x0FC63DAF, 0x8483, 0x4772, [0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4]);
-const APFS: Kind = (0x7C3457EF, 0x0000, 0x11AA, [0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC]);
 const HFS: Kind = (0x48465300, 0x0000, 0x11AA, [0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC]);
 
 /// A disk as the system describes it. Its partitions come from the disk itself.
@@ -114,6 +113,13 @@ fn read_table(f: &Found) -> io::Result<table::Table> {
     })
 }
 
+/// macOS keeps naming a file system after it was wiped, so check that something is really there.
+fn blank(index: u32, at: u64) -> bool {
+    let mut page = buffer();
+    let b = &mut as_bytes(&mut page)[..4096];
+    Raw::disk(index, false).and_then(|r| r.read(at, b)).is_ok() && b.iter().all(|x| *x == 0)
+}
+
 pub fn snapshot() -> io::Result<Vec<Disk>> {
     let mut found = system::disks()?;
     found.retain(|f| f.size >= 4 * MIB);
@@ -127,14 +133,14 @@ pub fn snapshot() -> io::Result<Vec<Disk>> {
         match read_table(&f) {
             Err(e) => fill(&format!("Cannot be read: {e}"), None),
             Ok(t) if t.style == Style::Raw => {
-                if let Some(v) = f.vols.remove(&0) {
+                if let Some(v) = f.vols.remove(&0).filter(|_| !blank(f.index, 0)) {
                     fill("", Some(v));
                 }
             }
             Ok(t) => {
                 (d.style, d.usable, d.extended, d.parts) = (t.style, t.usable, t.extended, t.parts);
                 for p in &mut d.parts {
-                    p.vol = f.vols.remove(&p.number);
+                    p.vol = f.vols.remove(&p.number).filter(|_| !blank(f.index, p.span.start));
                 }
             }
         }
@@ -154,8 +160,8 @@ pub fn guard(d: &Disk, _: &Partition) -> Res<()> {
 fn kinds(fs: &str) -> (Kind, u8) {
     match fs {
         "ext4" | "btrfs" => (LINUX, 0x83),
-        "APFS" => (APFS, 0xAF),
-        "HFS+" => (HFS, 0xAF),
+        // macOS claims anything marked as APFS at once, so diskutil has to set that mark while formatting.
+        "APFS" | "HFS+" => (HFS, 0xAF),
         "FAT32" => (BASIC, 0x0C),
         _ => (BASIC, 7),
     }
@@ -177,7 +183,8 @@ fn edit(raw: &Raw, d: &Disk, change: Edit) -> Res<()> {
 }
 
 fn format(d: &Disk, number: u32, span: Span, fs: &str, label: &str) -> Res<()> {
-    if fs == "FAT32" { copy::format_fat32(d, span, label) } else { system::format(d.index, number, fs, label) }
+    // Every Linux can make FAT32 this way, even without extra tools.
+    if fs == "FAT32" && cfg!(target_os = "linux") { copy::format_fat32(d, span, label) } else { system::format(d.index, number, fs, label) }
 }
 
 pub(crate) fn run(d: &Disk, op: &Op, progress: Progress) -> Res<()> {

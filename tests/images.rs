@@ -1,5 +1,5 @@
 //! Changes disk images the tests make themselves, never a real disk.
-//! Needs root: sudo -E cargo test --test images -- --ignored --test-threads=1
+//! Needs root: cargo test --test images --config "target.'cfg(unix)'.runner='sudo'" -- --ignored --test-threads=1
 #![cfg(unix)]
 use rustydisk::{
     copy,
@@ -202,6 +202,9 @@ fn the_running_system_is_protected() {
     }
     let system: Vec<_> = all.iter().filter(|d| d.system).collect();
     assert!(!system.is_empty());
+    if !MAC {
+        assert!(system.iter().any(|d| d.parts.iter().any(|p| p.vol.as_ref().is_some_and(|v| v.mounts.iter().any(|m| m == "/")))), "the main partition must be recognised");
+    }
     for d in system {
         for op in [Op::Erase, Op::Init(Style::Gpt), Op::Wipe { at: None }, Op::Delete { at: d.parts.first().map_or(0, |p| p.span.start) }] {
             assert!(preview(&mut d.clone(), &op).is_err());

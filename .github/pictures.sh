@@ -11,7 +11,7 @@ if [ "$(uname)" = Darwin ]; then
   disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage a.img | awk '{print $1}')
   hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage b.img
   diskutil partitionDisk "$disk" GPT APFS Photos 400M ExFAT SHARE 200M "Free Space" "" R
-  sudo -E "$app" > pictures/log.txt 2>&1 &
+  sudo "$app" > pictures/log.txt 2>&1 &
   sleep 20
   screencapture -x pictures/disks.png
   sudo pgrep -x rustydisk
@@ -26,14 +26,14 @@ sudo udevadm settle
 sudo mkfs.ext4 -q -L Photos "${disk}p1"
 sudo mkfs.exfat -L SHARE "${disk}p2" > /dev/null
 mkdir -p mnt && sudo mount "${disk}p1" mnt
-export DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1
+export DISPLAY=:9
 Xvfb :9 -screen 0 1080x680x24 +extension GLX > /dev/null 2>&1 &
 sleep 2
 shot() { sleep 1.5; import -window root "pictures/$1.png"; }
 click() { xdotool mousemove "$1" "$2" click 1; }
 for look in light dark; do
-  [ $look = dark ] && export RUSTYDISK_DARK=1
-  sudo -E "$app" > "pictures/log-$look.txt" 2>&1 &
+  dark=(); [ $look = dark ] && dark=(RUSTYDISK_DARK=1)
+  sudo env DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1 "${dark[@]}" "$app" > "pictures/log-$look.txt" 2>&1 &
   sleep 8
   xdotool search --name RustyDisk windowmove 0 0 windowsize 1080 680
   shot "$look-disks"
