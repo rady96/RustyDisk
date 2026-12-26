@@ -1,0 +1,3 @@
+# Without this the app needs VCRUNTIME140.dll, which a fresh Windows and the recovery system do not have.
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,32 @@
+[package]
+name = "rustydisk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Free, open source disk manager for Windows"
+
+[[bin]]
+name = "rustydisk"
+path = "src/main.rs"
+# Its manifest asks for admin, so Windows would refuse to start a test copy. The logic is tested in the library.
+test = false
+
+[dependencies]
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Vhd",
+  "Win32_System_IO", "Win32_System_Ioctl",
+  "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs",
+  "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Tests push hundreds of megabytes through these loops.
+[profile.dev]
+opt-level = 1
