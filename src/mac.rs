@@ -158,7 +158,8 @@ pub fn disks() -> io::Result<Vec<Found>> {
     Ok(out)
 }
 
-/// Unmounts the disk and checks that it can be written. macOS refuses that while anything on it is mounted.
+/// Unmounts the disk and opens it for writing. macOS refuses that while anything on it is mounted, and mounts
+/// nothing on it while it stays open. Closing it makes macOS look at the disk again.
 pub fn release(index: u32) -> Res<Option<File>> {
     let mut last = String::new();
     for _ in 0..12 {
@@ -168,7 +169,9 @@ pub fn release(index: u32) -> Res<Option<File>> {
         tool("The disk is in use. Close any programs using it and try again", "diskutil", &["unmountDisk", &name(index)])?;
         match open_raw(index, true) {
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => last = e.to_string(),
-            _ => return Ok(None),
+            Ok(f) => return Ok(Some(f)),
+            // A disk that cannot be written can still be copied from.
+            Err(_) => return Ok(None),
         }
         sleep(Duration::from_millis(250));
     }

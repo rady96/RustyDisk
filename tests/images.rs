@@ -71,7 +71,8 @@ impl Drop for Image {
 fn check(img: &Image) {
     if MAC {
         if img.now().style == Style::Gpt {
-            sh(&format!("diskutil verifyDisk {}", img.dev));
+            let out = sh(&format!("gpt -r show {}", img.dev));
+            assert!(out.contains("Sec GPT table") && !out.to_lowercase().contains("invalid") && !out.contains("error"), "{out}");
         }
     } else {
         let out = sh(&format!("sfdisk --verify {} 2>&1", img.dev));
@@ -196,7 +197,9 @@ fn mbr() {
 #[test]
 #[ignore = "needs root"]
 fn the_running_system_is_protected() {
+    let t = std::time::Instant::now();
     let all = snapshot().unwrap();
+    println!("reading the disks took {:?}", t.elapsed());
     for d in &all {
         println!("{} {:?} {} system={} {:?}", name(d.index), d.model, d.size, d.system, d.parts.iter().map(|p| (p.number, &p.name, p.vol.as_ref().map(|v| (&v.fs, &v.mounts)))).collect::<Vec<_>>());
     }

@@ -4,12 +4,14 @@ set -euo pipefail
 [ -n "${CI:-}" ] || { echo "This is only for GitHub's machines."; exit 1; }
 mkdir -p pictures
 app=target/debug/rustydisk
-truncate -s 900M a.img
-truncate -s 600M b.img
+work=$(mktemp -d) # outside the project, so nothing trips over the mounted folder
+a=$work/a.img b=$work/b.img
+truncate -s 900M "$a"
+truncate -s 600M "$b"
 
 if [ "$(uname)" = Darwin ]; then
-  disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage a.img | awk '{print $1}')
-  hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage b.img
+  disk=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$a" | awk '{print $1}')
+  hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$b"
   diskutil partitionDisk "$disk" GPT APFS Photos 400M ExFAT SHARE 200M "Free Space" "" R
   sudo "$app" > pictures/log.txt 2>&1 &
   sleep 20
@@ -19,13 +21,13 @@ if [ "$(uname)" = Darwin ]; then
   exit
 fi
 
-disk=$(sudo losetup -fP --show a.img)
-sudo losetup -fP b.img
+disk=$(sudo losetup -fP --show "$a")
+sudo losetup -fP "$b"
 printf 'label: gpt\n,400M,L,\n,200M,L,\n' | sudo sfdisk -q "$disk"
 sudo udevadm settle
 sudo mkfs.ext4 -q -L Photos "${disk}p1"
 sudo mkfs.exfat -L SHARE "${disk}p2" > /dev/null
-mkdir -p mnt && sudo mount "${disk}p1" mnt
+mkdir "$work/mnt" && sudo mount "${disk}p1" "$work/mnt"
 export DISPLAY=:9
 Xvfb :9 -screen 0 1080x680x24 +extension GLX > /dev/null 2>&1 &
 sleep 2

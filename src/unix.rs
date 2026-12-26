@@ -115,6 +115,9 @@ fn read_table(f: &Found) -> io::Result<table::Table> {
 
 /// macOS keeps naming a file system after it was wiped, so check that something is really there.
 fn blank(index: u32, at: u64) -> bool {
+    if cfg!(target_os = "linux") {
+        return false;
+    }
     let mut page = buffer();
     let b = &mut as_bytes(&mut page)[..4096];
     Raw::disk(index, false).and_then(|r| r.read(at, b)).is_ok() && b.iter().all(|x| *x == 0)

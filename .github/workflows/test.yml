@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq exfatprogs btrfs-progs ntfs-3g dosfstools xvfb xdotool imagemagick libgl1-mesa-dri
+        run: sudo apt-get update -q && sudo apt-get install -yq exfatprogs btrfs-progs ntfs-3g dosfstools xvfb xdotool imagemagick libgl1-mesa-dri libxkbcommon-x11-0
       - run: cargo test --locked --lib
       - if: runner.os != 'Windows'
         run: cargo test --locked --test images --config "target.'cfg(unix)'.runner='sudo env CI=1'" -- --ignored --test-threads=1 --nocapture
