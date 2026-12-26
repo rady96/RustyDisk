@@ -82,7 +82,11 @@ pub fn lock(d: &Disk, _: Span) -> Res<Lock> {
 
 /// Runs one of the system's own tools and returns what it printed.
 pub(crate) fn tool(what: &str, program: &str, args: &[&str]) -> Res<String> {
+    let started = std::time::Instant::now();
     let out = Command::new(program).args(args).env("LC_ALL", "C").stdin(Stdio::null()).output().map_err(say(what))?;
+    if cfg!(debug_assertions) && std::env::var_os("RUSTYDISK_TRACE").is_some() {
+        eprintln!("[{:.1?}] {program} {}: {}", started.elapsed(), args.join(" "), out.status);
+    }
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }

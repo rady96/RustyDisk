@@ -32,7 +32,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -yq exfatprogs btrfs-progs ntfs-3g dosfstools xvfb xdotool imagemagick libgl1-mesa-dri libxkbcommon-x11-0
       - run: cargo test --locked --lib
       - if: runner.os != 'Windows'
-        run: cargo test --locked --test images --config "target.'cfg(unix)'.runner='sudo env CI=1'" -- --ignored --test-threads=1 --nocapture
+        timeout-minutes: 6
+        run: cargo test --locked --test images --config "target.'cfg(unix)'.runner='sudo env CI=1 RUSTYDISK_TRACE=1'" -- --ignored --test-threads=1 --nocapture
       - if: runner.os != 'Windows' && !cancelled()
         name: Open the app and take pictures of it
         run: cargo build --locked && bash .github/pictures.sh
