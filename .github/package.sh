@@ -31,6 +31,13 @@ P
     codesign --force --sign - "$app"
     codesign --verify --strict "$app"
     ditto -c -k --keepParent "$app" "dist/$name-macos-universal.zip"
+    # The usual Mac installer: a window where the app is dragged onto Applications.
+    box=$(mktemp -d)
+    ditto "$app" "$box/RustyDisk.app"
+    ln -s /Applications "$box/Applications"
+    # Creating it sometimes fails with "Resource busy" on GitHub's machines.
+    for _ in 1 2 3 4 5; do hdiutil create -quiet -ov -volname RustyDisk -srcfolder "$box" -format UDZO -imagekey zlib-level=9 "dist/$name-macos-universal.dmg" && break; sleep 3; done
+    hdiutil verify -quiet "dist/$name-macos-universal.dmg"
     ;;
   Linux)
     cargo build --release --locked

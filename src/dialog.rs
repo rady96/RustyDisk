@@ -1,6 +1,6 @@
 //! One small form used for every question, plus the file pickers.
-use crate::draw::{self, Look, px};
-use rustydisk::disk::wide;
+use crate::draw::{self, GdiPen, px};
+use rustydisk::{design::{Face, Font, Look, Pen}, disk::wide};
 use std::{cell::RefCell, mem, path::PathBuf, ptr};
 use windows_sys::Win32::{
     Foundation::*,
@@ -26,13 +26,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
     unsafe {
         match msg {
             WM_DRAWITEM => {
-                draw::draw_item(&*(lp as *const DRAWITEMSTRUCT));
+                draw::draw_item(&*(lp as *const DRAWITEMSTRUCT), false);
                 1
             }
             WM_ERASEBKGND => {
-                let mut r = mem::zeroed();
-                GetClientRect(h, &mut r);
-                draw::fill(wp as HDC, &r, draw::THEME.get().back);
+                draw::plain_background(h, wp as HDC);
                 1
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => draw::field_colors(wp as HDC),
@@ -81,11 +79,16 @@ pub fn ask(parent: HWND, title: &str, note: &str, fields: &[Field], ok: &str, da
         wc.lpszClassName = class.as_ptr();
         RegisterClassW(&wc); // fails harmlessly after the first time
 
-        let (width, pad, notes) = (px(480), px(20), note.lines().count() as i32);
+        let (pad, notes) = (px(20), note.lines().count() as i32);
+        let mut pen = GdiPen { dc: GetDC(parent), from: [0, 0] };
+        let words = note.lines().map(|l| pen.width(l, Font::Text)).fold(0.0, f32::max) + if danger { 24.0 } else { 0.0 };
+        ReleaseDC(parent, pen.dc);
+        // Some designs have wide letters.
+        let width = px(words as i32 + 48).clamp(px(480), px(860));
         let height = pad * 2 + notes * px(20) + px(12) + fields.iter().map(|f| px(if matches!(f, Field::Check(..)) { 28 } else { 60 })).sum::<i32>() + px(42);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = RECT { left: 0, top: 0, right: width, bottom: height };
-        AdjustWindowRectExForDpi(&mut r, style, 0, 0, draw::DPI.get());
+        AdjustWindowRectExForDpi(&mut r, style, 0, 0, GetDpiForWindow(parent));
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let mut p = mem::zeroed();
         GetWindowRect(parent, &mut p);
@@ -96,10 +99,10 @@ pub fn ask(parent: HWND, title: &str, note: &str, fields: &[Field], ok: &str, da
         }
         draw::dark_frame(hwnd);
         let inner = width - 2 * pad;
-        let look = |c: HWND, l| { SetWindowLongPtrW(c, GWLP_USERDATA, draw::pack(l, danger && l == Look::Danger, 0, 0)); };
+        let look = |c: HWND, f: Face| { SetWindowLongPtrW(c, GWLP_USERDATA, f.pack() as isize); };
         let n = child(hwnd, "STATIC", note, draw::SS_OWNERDRAW, [pad, pad, inner, notes * px(20)], -1);
         // A warning sign for anything that destroys data.
-        SetWindowLongPtrW(n, GWLP_USERDATA, draw::pack(Look::Text, danger, 0, if danger { 0xE7BA } else { 0 }));
+        look(n, Face { selected: danger, icon: if danger { '\u{E7BA}' } else { '\0' }, ..Face::new(Look::Note) });
         let mut y = pad + notes * px(20) + px(12);
         let mut list = Vec::new();
         for f in fields {
@@ -113,7 +116,7 @@ pub fn ask(parent: HWND, title: &str, note: &str, fields: &[Field], ok: &str, da
                 }
                 Field::Text(n, _) | Field::Choice(n, ..) => *n,
             };
-            look(child(hwnd, "STATIC", name, draw::SS_OWNERDRAW, [pad, y, inner, px(20)], -1), Look::Title);
+            look(child(hwnd, "STATIC", name, draw::SS_OWNERDRAW, [pad, y, inner, px(20)], -1), Face { selected: true, ..Face::new(Look::Note) });
             let at = [pad, y + px(22), inner, px(26)];
             let c = match f {
                 Field::Text(_, v) => {
@@ -139,9 +142,9 @@ pub fn ask(parent: HWND, title: &str, note: &str, fields: &[Field], ok: &str, da
         let (bw, bh) = (px(130), px(34));
         let b = WS_TABSTOP | BS_OWNERDRAW as u32;
         let go = child(hwnd, "BUTTON", ok, b, [width - pad - bw, y, bw, bh], IDOK);
-        look(go, if danger { Look::Danger } else { Look::Primary });
+        look(go, if danger { Face { selected: true, danger: true, ..Face::new(Look::Button) } } else { Face::new(Look::Primary) });
         let cancel = child(hwnd, "BUTTON", "Cancel", b, [width - pad - bw * 2 - px(8), y, bw, bh], IDCANCEL);
-        look(cancel, Look::Button);
+        look(cancel, Face::new(Look::Button));
         draw::track_hover(go);
         draw::track_hover(cancel);
         SetFocus(*list.first().unwrap_or(if danger { &cancel } else { &go }));

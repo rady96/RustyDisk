@@ -1,7 +1,11 @@
 /// Where people can support the project.
 pub const COFFEE: &str = "https://buymeacoffee.com/hiveledger";
 
+/// Where the project lives.
+pub const SOURCE: &str = "https://github.com/rady96/RustyDisk";
+
 pub mod copy;
+pub mod design;
 mod ext4;
 pub mod fat32;
 pub mod files;

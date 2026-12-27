@@ -94,6 +94,13 @@ pub fn bitlocker_off(drive: &str) -> Res<String> {
 
 /// FAT32 to NTFS, keeping the files. `label` is the drive's current name, which the tool asks for.
 pub fn to_ntfs(drive: &str, label: &str) -> Res<String> {
+    // A virus scanner or File Explorer may still be looking at the drive, but not for long.
+    for _ in 0..4 {
+        if let Ok(t) = tool("convert.exe", &[drive, "/FS:NTFS"], &format!("{label}\nN\n"), 0) {
+            return Ok(t);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
     tool("convert.exe", &[drive, "/FS:NTFS"], &format!("{label}\nN\n"), 0)
 }
 

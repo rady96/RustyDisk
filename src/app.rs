@@ -1,9 +1,10 @@
 //! The window on Linux and macOS. The whole page is drawn again from `App` whenever something changes.
-use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
 use egui_phosphor::regular as icon;
 use rustydisk::{
-    COFFEE,
+    COFFEE, SOURCE,
     copy,
+    design::{self, Align, Body, Button, Corner, Design, DiskRow, Disks, Font, Look, Mode, Options, Palette, PartRow, Pen, Settings, State, Tools},
     disk::{self, Disk, FORMATS, OS, Style, can_make, name, snapshot},
     files, glass,
     layout::{MIB, Span, gaps, human},
@@ -28,37 +29,15 @@ const NO_USB: &str = "To use another kind of disk, right click it on the Disks p
 
 /// macOS mounts everything again by itself. Linux leaves that to the person.
 const UNMOUNTS: &str = if cfg!(target_os = "macos") { "Everything on the disks involved is unmounted while this runs." } else { "Everything on the disks involved is unmounted first. Open it again in your file manager afterwards." };
-const PAGES: [(&str, &str); 5] = [("Disks", icon::HARD_DRIVE), ("Health", icon::HEARTBEAT), ("Recover", icon::CLOCK_COUNTER_CLOCKWISE), ("Clean up", icon::BROOM), ("Boot", icon::POWER)];
-
-struct Theme {
-    back: Color32,
-    panel: Color32,
-    raised: Color32,
-    line: Color32,
-    text: Color32,
-    muted: Color32,
-    accent: Color32,
-    /// The accent when it is a thin shape on a panel instead of a filled button.
-    accent_ink: Color32,
-    used: Color32,
-    danger: Color32,
-}
+const PAGES: [(&str, &str); 6] = [("Disks", icon::HARD_DRIVE), ("Health", icon::HEARTBEAT), ("Recover", icon::CLOCK_COUNTER_CLOCKWISE), ("Clean up", icon::BROOM), ("Boot", icon::POWER), ("Settings", icon::GEAR)];
 
 const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-const LIGHT: Theme = Theme {
-    back: rgb(0xF6F6F7), panel: rgb(0xFFFFFF), raised: rgb(0xEAEAED), line: rgb(0xD9D9DE), text: rgb(0x18181B), muted: rgb(0x5A5A64),
-    accent: rgb(0xB93A0A), accent_ink: rgb(0xB93A0A), used: rgb(0x3A6EA5), danger: rgb(0xB3261E),
-};
-const DARK: Theme = Theme {
-    back: rgb(0x151517), panel: rgb(0x1D1D20), raised: rgb(0x2A2A2E), line: rgb(0x3A3A40), text: rgb(0xF5F5F5), muted: rgb(0xA6A6AE),
-    accent: rgb(0xC2410C), accent_ink: rgb(0xF08A5D), used: rgb(0x6FA3DB), danger: rgb(0xFF8A80),
-};
-
-fn theme(ui: &Ui) -> &'static Theme {
-    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
+/// The colours in use, kept where every part of the window can reach them.
+fn theme(ui: &Ui) -> Palette {
+    ui.data(|d| d.get_temp(egui::Id::NULL)).unwrap_or(design::palette(Design::Rusty, false))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,11 +49,12 @@ enum Pick {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
+    Page(usize), Set(Settings), Source, Coffee, Select(Pick), Scroll(i32), Waiting, Cancel,
     New, Resize, Extend, Format, Check, Active, Delete, Wipe, SetUp, FormatDisk, Erase, Clone, Backup, Restore, Iso,
     Refresh, Apply, Undo, UndoAll, Open, ShowFile, Copy,
     Speed, Surface, Lost, Undelete, BringBack, SaveFiles,
     Space, Large, Duplicates, Junk, Trash, Shred, MoveFolder,
-    MakeUsb, GetIso, Sums, Prove,
+    MakeUsb, GetIso, Sums, Prove, SelectAll,
 }
 
 #[derive(Clone)]
@@ -157,7 +137,9 @@ struct Ask {
 
 struct App {
     ctx: egui::Context,
+    settings: Settings,
     page: usize,
+    scroll: usize,
     disks: Vec<Disk>,
     queue: Queue,
     pick: Option<Pick>,
@@ -202,6 +184,21 @@ fn browse(kind: Browse, start: &str) -> Option<String> {
     let zenity: &[&str] = match kind { Browse::Open => &["--file-selection", &name], Browse::Save => &["--file-selection", "--save", &name], Browse::Folder => &["--file-selection", "--directory", &name] };
     let kdialog = match kind { Browse::Open => "--getopenfilename", Browse::Save => "--getsavefilename", Browse::Folder => "--getexistingdirectory" };
     run("zenity", zenity).or_else(|| run("kdialog", &[kdialog, start])).flatten()
+}
+
+/// Where this person's settings are.
+fn settings_file() -> PathBuf {
+    home().join(if cfg!(target_os = "macos") { "Library/Application Support/RustyDisk/settings" } else { ".config/rustydisk/settings" })
+}
+
+/// Reads or writes as the person using the app, so a planted link cannot trick root into touching another file.
+fn as_person<T: Send + 'static>(work: impl FnOnce(PathBuf) -> std::io::Result<T> + Send + 'static) -> Res<T> {
+    let path = settings_file();
+    thread::spawn(move || disk::as_user().and_then(|_| work(path).map_err(|e| e.to_string()))).join().unwrap_or_else(|_| Err("It stopped halfway.".into()))
+}
+
+fn load_settings() -> Settings {
+    Settings::read(&as_person(std::fs::read_to_string).unwrap_or_default())
 }
 
 impl App {
@@ -368,6 +365,23 @@ impl App {
                     let style = if v[2].starts_with("MBR") { Style::Mbr } else { Style::Gpt };
                     a.add(Op::FormatDisk { style, fs: v[0].clone(), label: v[1].clone(), letter: None }, i);
                 });
+            }
+            (Act::Page(p), _) => self.go(p),
+            (Act::Select(p), _) => self.pick = if self.pick == Some(p) { None } else { Some(p) },
+            (Act::Scroll(by), _) => self.scroll = self.scroll.saturating_add_signed(by as isize).min(self.disks.len().saturating_sub(1)),
+            (Act::Coffee, _) => self.open(COFFEE),
+            (Act::Source, _) => self.open(SOURCE),
+            (Act::Cancel, _) => if let Some(j) = &self.job {
+                j.meter.cancel.store(true, Relaxed);
+            },
+            (Act::SelectAll, _) => {
+                let all = self.rows.iter().all(|r| r.on);
+                self.rows.iter_mut().for_each(|r| r.on = !all);
+            }
+            (Act::Set(s), _) => {
+                self.settings = s;
+                let saved = as_person(move |path| std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|_| std::fs::write(&path, s.write())));
+                self.status = saved.err().map(|e| format!("This choice lasts until you close RustyDisk, because it could not be saved: {e}")).unwrap_or_default();
             }
             (Act::Refresh, _) => self.refresh(),
             (Act::Apply, _) => self.apply(),
@@ -634,61 +648,97 @@ impl App {
     }
 }
 
-fn text_at(ui: &Ui, at: egui::Pos2, text: &str, size: f32, color: Color32, width: f32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), FontId::proportional(size), color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
-    let galley = ui.painter().layout_job(job);
-    ui.painter().galley(at, galley, color);
+fn button(ui: &mut Ui, glyph: &str, text: &str, fill: u32, ink: u32) -> bool {
+    ui.add(egui::Button::new(RichText::new(format!("{glyph}  {text}")).color(rgb(ink))).fill(rgb(fill)).min_size(vec2(0.0, 34.0))).clicked()
 }
 
-/// A clickable area with a border that shows hover, focus and selection.
-fn card(ui: &mut Ui, size: Vec2, selected: bool, fill: Color32, spoken: &str) -> (Rect, egui::Response) {
-    let t = theme(ui);
-    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-    r.widget_info(|| WidgetInfo::selected(egui::accesskit::Role::Button, ui.is_enabled(), selected, spoken));
-    let hot = r.hovered() || r.has_focus();
-    let line = if selected || r.has_focus() { Stroke::new(2.0, t.accent_ink) } else { Stroke::new(1.0, if hot { t.muted } else { t.line }) };
-    ui.painter().rect(rect, 8, if selected { t.raised } else { fill }, line, StrokeKind::Inside);
-    (rect, r)
+/// Draws the designs with egui.
+struct EguiPen {
+    painter: egui::Painter,
+    theme: Palette,
+    mono: bool,
+    head: f32,
 }
 
-fn button(ui: &mut Ui, glyph: &str, text: &str, fill: Color32, ink: Color32) -> bool {
-    ui.add(egui::Button::new(RichText::new(format!("{glyph}  {text}")).color(ink)).fill(fill).min_size(vec2(0.0, 34.0))).clicked()
-}
-
-fn glass_button(ui: &mut Ui, glyph: &str, text: &str) -> bool {
-    let t = theme(ui);
-    let dark = ui.visuals().dark_mode;
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), glass::HEIGHT as f32), Sense::click());
-    r.widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Button, ui.is_enabled(), text));
-    let scale = ui.ctx().pixels_per_point();
-    let size = [(rect.width() * scale).round() as usize, (rect.height() * scale).round() as usize];
-    let look = (size, dark, r.hovered(), r.is_pointer_button_down_on());
-    // Drawn once for each look, then kept.
-    let id = egui::Id::unique(("glass", look));
-    let kept = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id));
-    let picture = kept.unwrap_or_else(|| {
-        let pixels = glass::pill(size[0], size[1], scale, dark, look.2, look.3).iter().map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
-        let h = ui.ctx().load_texture("glass", egui::ColorImage::new(size, pixels), egui::TextureOptions::LINEAR);
-        ui.ctx().data_mut(|d| d.insert_temp(id, h.clone()));
-        h
-    });
-    ui.painter().image(picture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    // The shadow leaves more room below the glass than above it.
-    let body = rect.shrink(4.0).translate(vec2(0.0, -1.0));
-    if r.has_focus() {
-        ui.painter().rect_stroke(body, 18, Stroke::new(2.0, t.text), StrokeKind::Inside);
+impl EguiPen {
+    fn area(r: design::Rect) -> Rect {
+        Rect::from_min_size(pos2(r[0], r[1]), vec2(r[2], r[3]))
     }
-    ui.painter().text(body.center(), Align2::CENTER_CENTER, format!("{glyph}  {text}"), FontId::proportional(14.0), t.text);
-    r.clicked()
+
+    fn font(&self, font: Font) -> FontId {
+        let size = match font { Font::Small => 12.0, Font::Text | Font::Strong => 14.0, Font::Title => 16.0, Font::Head => self.head };
+        if self.mono { FontId::monospace(size - 1.0) } else { FontId::proportional(size) }
+    }
 }
 
-/// Shares `room` between items by size, but gives each at least `least`.
-fn widths(items: &[(Span, bool)], room: f32, least: f32) -> Vec<f32> {
-    let least = least.min(room / items.len().max(1) as f32).max(1.0);
-    let total = items.iter().map(|i| i.0.len as f64).sum::<f64>().max(1.0);
-    let spare = (room - least * items.len() as f32).max(0.0) as f64;
-    items.iter().map(|i| least + (spare * i.0.len as f64 / total) as f32).collect()
+impl Pen for EguiPen {
+    fn shape(&mut self, r: design::Rect, corner: Corner, fill: Option<u32>, line: Option<(u32, f32, bool)>) {
+        let area = Self::area(r);
+        let fill = fill.map_or(Color32::TRANSPARENT, rgb);
+        let stroke = line.map_or(Stroke::NONE, |l| Stroke::new(l.1, rgb(l.0)));
+        let inner = area.shrink(stroke.width / 2.0);
+        match corner {
+            Corner::Round(radius) if line.is_none_or(|l| !l.2) => {
+                self.painter.rect(area, radius.min(area.height() / 2.0).min(area.width() / 2.0), fill, stroke, StrokeKind::Inside);
+            }
+            Corner::Round(radius) => {
+                self.painter.rect_filled(area, radius, fill);
+                let c = [inner.left_top(), inner.right_top(), inner.right_bottom(), inner.left_bottom(), inner.left_top()];
+                self.painter.extend(egui::Shape::dashed_line(&c, stroke, 4.0, 3.0));
+            }
+            Corner::Cut(size) => {
+                let c = size.min(area.width() / 2.0).min(area.height() / 2.0);
+                let points = vec![inner.left_top(), inner.right_top() - vec2(c, 0.0), inner.right_top() + vec2(0.0, c), inner.right_bottom(), inner.left_bottom() + vec2(c, 0.0), inner.left_bottom() - vec2(0.0, c)];
+                if line.is_some_and(|l| l.2) {
+                    self.painter.add(egui::Shape::convex_polygon(points.clone(), fill, Stroke::NONE));
+                    self.painter.extend(egui::Shape::dashed_line(&[points.clone(), vec![points[0]]].concat(), stroke, 4.0, 3.0));
+                } else {
+                    self.painter.add(egui::Shape::convex_polygon(points, fill, stroke));
+                }
+            }
+        }
+    }
+
+    fn stroke(&mut self, a: [f32; 2], b: [f32; 2], color: u32, width: f32) {
+        self.painter.line_segment([pos2(a[0], a[1]), pos2(b[0], b[1])], Stroke::new(width, rgb(color)));
+    }
+
+    fn text(&mut self, r: design::Rect, text: &str, font: Font, color: u32, align: Align) {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), self.font(font), rgb(color));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(r[2]);
+        let galley = self.painter.layout_job(job);
+        let left = match align { Align::Left => 0.0, Align::Center => (r[2] - galley.size().x) / 2.0, Align::Right => r[2] - galley.size().x };
+        let at = pos2(r[0] + left, r[1] + (r[3] - galley.size().y) / 2.0);
+        // The font has only one weight, so a second copy right beside it makes the words bolder.
+        if matches!(font, Font::Strong | Font::Title | Font::Head) {
+            self.painter.galley(at + vec2(0.4, 0.0), galley.clone(), rgb(color));
+        }
+        self.painter.galley(at, galley, rgb(color));
+    }
+
+    fn icon(&mut self, r: design::Rect, icon: char, big: bool, color: u32) {
+        self.painter.text(Self::area(r).center(), Align2::CENTER_CENTER, icon, FontId::proportional(if big { 23.0 } else { 17.0 }), rgb(color));
+    }
+
+    fn glass(&mut self, r: design::Rect, hot: bool, pressed: bool) {
+        let ctx = self.painter.ctx().clone();
+        let scale = ctx.pixels_per_point();
+        let size = [(r[2] * scale).round() as usize, (r[3] * scale).round() as usize];
+        // Drawn once for each look, then kept.
+        let id = egui::Id::unique(("glass", size, self.theme.dark, hot, pressed));
+        let kept = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id));
+        let picture = kept.unwrap_or_else(|| {
+            let pixels = glass::pill(size[0], size[1], scale, self.theme.dark, hot, pressed).iter().map(|c| Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
+            let h = ctx.load_texture("glass", egui::ColorImage::new(size, pixels), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, h.clone()));
+            h
+        });
+        self.painter.image(picture.id(), Self::area(r), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+
+    fn width(&mut self, text: &str, font: Font) -> f32 {
+        self.painter.layout_no_wrap(text.into(), self.font(font), Color32::WHITE).size().x + 1.0
+    }
 }
 
 fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str, &'static str, Act)>) {
@@ -751,8 +801,17 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
 type Choice = (&'static str, &'static str, Act);
 const WAITING: [Choice; 3] = [("Apply", icon::CHECK, Act::Apply), ("Undo last", icon::ARROW_COUNTER_CLOCKWISE, Act::Undo), ("Undo all", icon::X, Act::UndoAll)];
 
+fn choice(c: &Choice) -> Button<Act> {
+    (c.0, glyph(c.1), c.2, dangerous(c.2))
+}
+
+/// The icon font gives each icon as a short text.
+fn glyph(icon: &str) -> char {
+    icon.chars().next().unwrap_or_default()
+}
+
 fn dangerous(act: Act) -> bool {
-    matches!(act, Act::Erase | Act::Wipe | Act::Delete | Act::FormatDisk)
+    matches!(act, Act::Erase | Act::Wipe | Act::Delete | Act::FormatDisk | Act::Shred)
 }
 
 /// A right-click menu on `r`. Returns what was picked.
@@ -763,7 +822,7 @@ fn menu(r: &egui::Response, items: &[Choice]) -> Option<Act> {
             let t = theme(ui);
             for (label, glyph, act) in items {
                 let ink = if dangerous(*act) { t.danger } else { t.text };
-                if ui.add(egui::Button::new(RichText::new(format!("{glyph}  {label}")).color(ink)).min_size(vec2(180.0, 30.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new(format!("{glyph}  {label}")).color(rgb(ink))).min_size(vec2(180.0, 30.0))).clicked() {
                     picked = Some(*act);
                     ui.close();
                 }
@@ -796,52 +855,6 @@ fn tools(page: usize) -> (&'static str, &'static [Tool]) {
 }
 
 impl App {
-    fn side(&mut self, ui: &mut Ui) {
-        let t = theme(ui);
-        ui.spacing_mut().item_spacing.y = 4.0;
-        for (i, (label, glyph)) in PAGES.iter().enumerate() {
-            let on = self.page == i;
-            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-            r.widget_info(|| WidgetInfo::selected(egui::accesskit::Role::Button, ui.is_enabled(), on, label));
-            if on || r.hovered() {
-                ui.painter().rect_filled(rect, 6, if on { t.raised } else { t.back });
-            }
-            if r.has_focus() {
-                ui.painter().rect_stroke(rect, 6, Stroke::new(2.0, t.accent_ink), StrokeKind::Inside);
-            }
-            if on {
-                ui.painter().rect_filled(Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(3.0, 20.0)), 2, t.accent_ink);
-            }
-            let ink = if on { t.text } else { t.muted };
-            ui.painter().text(pos2(rect.left() + 24.0, rect.center().y), Align2::CENTER_CENTER, glyph, FontId::proportional(18.0), if on { t.accent_ink } else { t.muted });
-            ui.painter().text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(15.0), ink);
-            if r.clicked() {
-                self.go(i);
-            }
-        }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            if glass_button(ui, icon::COFFEE, "Buy me a coffee") {
-                let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-                if disk::user_command(program).arg(COFFEE).spawn().is_err() {
-                    self.message("Could not open your browser", format!("The address is {COFFEE}"));
-                }
-            }
-        });
-    }
-
-    fn head(&mut self, ui: &mut Ui) {
-        let t = theme(ui);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(PAGES[self.page].0).size(24.0).color(t.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, icon::ARROWS_CLOCKWISE, "Refresh", t.raised, t.text) {
-                    self.refresh();
-                }
-            });
-        });
-        ui.add_space(8.0);
-    }
-
     /// Right clicking something selects it and offers everything that can be done with it.
     fn pick_menu(&mut self, r: &egui::Response, pick: Pick, disks: &[Disk]) {
         if r.secondary_clicked() {
@@ -866,144 +879,141 @@ impl App {
         }
     }
 
-    fn disk_row(&mut self, ui: &mut Ui, d: &Disk, disks: &[Disk]) {
-        const TALL: f32 = 88.0;
-        let t = theme(ui);
-        let toggle = |now: &mut Option<Pick>, p: Pick| *now = if *now == Some(p) { None } else { Some(p) };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let style = match d.style { Style::Gpt => "GPT", Style::Mbr => "MBR", Style::Raw if d.parts.is_empty() => "Not set up", Style::Raw => "No partition table" };
-            let info = format!("{}  {style}", human(d.size));
-            let pick = Pick::Disk(d.index);
-            let (r, clicked) = card(ui, vec2(236.0, TALL), self.pick == Some(pick), t.panel, &format!("{} {} {info}", name(d.index), d.model));
-            ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, icon::HARD_DRIVE, FontId::proportional(24.0), t.accent_ink);
-            for (n, (line, size, ink)) in [(name(d.index), 15.0, t.text), (d.model.clone(), 13.0, t.muted), (info, 13.0, t.muted)].into_iter().enumerate() {
-                text_at(ui, r.min + vec2(46.0, 14.0 + 21.0 * n as f32), &line, size, ink, r.width() - 56.0);
+    /// What is on the page now. The design decides where it goes and how it looks.
+    fn view(&self, disks: &[Disk]) -> design::Page<Act> {
+        let busy = self.job.is_some();
+        let (done, total, can_cancel) = self.job.as_ref().map_or((0, 0, false), |j| (j.meter.done.load(Relaxed), j.meter.total.load(Relaxed), j.meter.can_cancel.load(Relaxed)));
+        let percent = (total > 0).then(|| (done.min(total) * 100 / total) as u8);
+        let body = match self.page {
+            0 => Body::Disks(self.disks_body(disks)),
+            5 => Body::Options(Options {
+                now: self.settings, change: Act::Set, links: vec![choice(&("Open RustyDisk on GitHub", icon::GLOBE, Act::Source))], about: concat!("RustyDisk ", env!("CARGO_PKG_VERSION"), ". Free and open source.").into(),
+            }),
+            n => {
+                let (note, all) = tools(n);
+                // What can be done with the results shows up along with them.
+                let has = |f: fn(&Data) -> bool| self.rows.iter().any(|r| f(&r.data));
+                let mut chosen = vec![];
+                if has(|d| matches!(d, Data::Lost(..))) {
+                    chosen.push(("Bring back selected partition", icon::ARROW_COUNTER_CLOCKWISE, Act::BringBack));
+                } else if has(|d| matches!(d, Data::Deleted(..))) {
+                    chosen.push(("Save selected files", icon::FLOPPY_DISK, Act::SaveFiles));
+                } else if has(|d| matches!(d, Data::File(_))) {
+                    chosen.push(("Move selected to Trash", icon::TRASH, Act::Trash));
+                }
+                if chosen.first().is_some_and(|c| c.2 != Act::BringBack) {
+                    chosen.push((if self.rows.iter().all(|r| r.on) { "Select none" } else { "Select all" }, icon::CHECK, Act::SelectAll));
+                }
+                Body::Tools(Tools { note, tools: all.iter().map(|t| (t.0, t.1, glyph(t.2), t.3)).collect(), chosen: chosen.iter().map(choice).collect(), results: !self.rows.is_empty() })
             }
-            if clicked.clicked() {
-                toggle(&mut self.pick, pick);
-            }
-            self.pick_menu(&clicked, pick, disks);
+        };
+        design::Page {
+            tabs: PAGES.iter().enumerate().map(|(i, p)| (p.0, glyph(p.1), Act::Page(i))).collect(), tab: self.page, tabs_on: !busy,
+            coffee: Some(choice(&("Buy me a coffee", icon::COFFEE, Act::Coffee))), refresh: choice(&("Refresh", icon::ARROWS_CLOCKWISE, Act::Refresh)), body,
+            status: match (&self.job, percent) { (Some(j), Some(p)) => format!("{}: {p}%", j.name), (Some(j), None) => format!("{}…", j.name), _ => self.status.clone() },
+            status_icon: if busy { glyph(icon::GEAR) } else if self.status.is_empty() { '\0' } else { glyph(icon::INFO) },
+            busy, done: percent, cancel: can_cancel.then(|| choice(&("Cancel", icon::X, Act::Cancel))),
+        }
+    }
+
+    fn disks_body(&self, disks: &[Disk]) -> Disks<Act> {
+        let rows = disks.iter().map(|d| {
             // Partitions and free space, in disk order. A lone 1 MB remainder is only alignment slack.
             let mut items: Vec<(Span, bool)> = d.parts.iter().map(|p| (p.span, true)).collect();
             if !(d.style == Style::Raw && !d.parts.is_empty()) {
                 items.extend(gaps(d.usable, &d.spans()).into_iter().filter(|g| g.len > MIB).map(|g| (g, false)));
             }
             items.sort_by_key(|i| i.0.start);
-            let room = ui.available_width() - 4.0 * items.len().saturating_sub(1) as f32;
-            for ((span, real), w) in items.iter().zip(widths(&items, room, 112.0)) {
-                let vol = d.parts.iter().find(|p| *real && p.span.start == span.start).and_then(|p| p.vol.as_ref());
-                let pick = if *real { Pick::Part(d.index, span.start) } else { Pick::Gap(d.index, *span) };
-                let title = if *real { part_name(d, span.start) } else { "Unallocated".into() };
-                let size = format!("{} {}", human(span.len), vol.map_or("", |v| v.fs.as_str()));
-                let free = vol.filter(|v| v.total > 0).map(|v| format!("{} free", human(v.free))).unwrap_or_default();
-                let (r, clicked) = card(ui, vec2(w, TALL), self.pick == Some(pick), if *real { t.panel } else { t.back }, &format!("{title} {size} {free}"));
-                for (n, (line, pt, ink)) in [(&title, 14.0, if *real { t.text } else { t.muted }), (&size, 13.0, t.muted), (&free, 13.0, t.muted)].into_iter().enumerate() {
-                    text_at(ui, r.min + vec2(10.0, 10.0 + 20.0 * n as f32), line, pt, ink, r.width() - 20.0);
-                }
-                if let Some(v) = vol.filter(|v| v.total > 0) {
-                    let bar = Rect::from_min_size(pos2(r.left() + 10.0, r.bottom() - 11.0), vec2(r.width() - 20.0, 4.0));
-                    ui.painter().rect_filled(bar, 2, t.line);
-                    let full = v.total.saturating_sub(v.free) as f32 / v.total as f32;
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * full, 4.0)), 2, t.used);
-                }
-                let clicked = clicked.on_hover_text(format!("{title}\n{size}\n{free}").trim_end());
-                if clicked.clicked() {
-                    toggle(&mut self.pick, pick);
-                }
-                self.pick_menu(&clicked, pick, disks);
+            let style = match d.style { Style::Gpt => "GPT", Style::Mbr => "MBR", Style::Raw if d.parts.is_empty() => "Not set up", Style::Raw => "No partition table" };
+            DiskRow {
+                name: name(d.index), model: d.model.clone(), info: format!("{}  {style}", human(d.size)), icon: glyph(icon::HARD_DRIVE), selected: self.pick == Some(Pick::Disk(d.index)), act: Act::Select(Pick::Disk(d.index)),
+                parts: items.into_iter().map(|(span, real)| {
+                    let pick = if real { Pick::Part(d.index, span.start) } else { Pick::Gap(d.index, span) };
+                    let vol = d.parts.iter().find(|p| real && p.span.start == span.start).and_then(|p| p.vol.as_ref());
+                    let sized = vol.filter(|v| v.total > 0);
+                    PartRow {
+                        title: if real { part_name(d, span.start) } else { "Unallocated".into() }, fs: vol.map(|v| v.fs.clone()).unwrap_or_default(), len: span.len, size: human(span.len),
+                        free: sized.map(|v| format!("{} free", human(v.free))).unwrap_or_default(), full: sized.map_or(0, |v| (v.total.saturating_sub(v.free) * 100 / v.total) as u8),
+                        empty: !real, selected: self.pick == Some(pick), act: Act::Select(pick),
+                    }
+                }).collect(),
             }
-        });
-        ui.add_space(4.0);
+        }).collect();
+        let (mut picked, actions) = actions_for(self.pick, disks);
+        if disks.is_empty() && self.job.is_none() {
+            picked = "No disks were found".into();
+        }
+        Disks {
+            rows, scroll: self.scroll, earlier: choice(&("Earlier disks", icon::CARET_UP, Act::Scroll(-1))), later: choice(&("More disks", icon::CARET_DOWN, Act::Scroll(1))), picked, actions: actions.iter().map(choice).collect(),
+            waiting: if self.queue.steps.is_empty() { vec![] } else { self.queue.list() }, wait: Act::Waiting, undo: choice(&WAITING[1]), apply: choice(&WAITING[0]),
+        }
     }
 
-    fn disks_page(&mut self, ui: &mut Ui) {
-        let t = theme(ui);
+    /// Draws the page, and does what was clicked.
+    fn show(&mut self, ui: &mut Ui) {
+        let (t, now) = (theme(ui), self.settings.design);
         let disks = self.queue.result(&self.disks);
-        for d in &disks {
-            self.disk_row(ui, d, &disks);
-        }
-        if disks.is_empty() && self.job.is_none() {
-            ui.label(RichText::new("No disks were found.").color(t.muted));
-        }
-        let (title, items) = actions_for(self.pick, &disks);
-        ui.add_space(6.0);
-        ui.label(RichText::new(title).size(15.0).color(t.text));
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            for (label, glyph, act) in items {
-                let ink = if dangerous(act) { t.danger } else { t.text };
-                if button(ui, glyph, label, t.raised, ink) {
-                    self.act(act);
-                }
+        let page = self.view(&disks);
+        let room = ui.max_rect();
+        let mut pen = EguiPen { painter: ui.painter().clone(), theme: t, mono: now == Design::Hacker, head: match now { Design::Apple => 26.0, Design::Simple => 32.0, Design::Hacker => 28.0, _ => 22.0 } };
+        let v = design::arrange(now, &page, room.width(), room.height(), &mut pen);
+        design::paint_back(&mut pen, &t, &v.back, [0.0, 0.0, room.width(), room.height()]);
+        let mut clicked = None;
+        // The empty space, below everything else. The keyboard skips it.
+        let rest = ui.interact(room, egui::Id::unique("rest"), Sense::CLICK);
+        if self.job.is_none() {
+            let mut items = vec![("Refresh", icon::ARROWS_CLOCKWISE, Act::Refresh)];
+            if self.page == 0 && !self.queue.steps.is_empty() {
+                items.extend(WAITING);
             }
-        });
-        // The empty space below.
-        let rest = ui.allocate_response(ui.available_size().max(vec2(0.0, 24.0)), Sense::click());
-        let mut items = vec![("Refresh", icon::ARROWS_CLOCKWISE, Act::Refresh)];
-        if !self.queue.steps.is_empty() {
-            items.extend(WAITING);
+            clicked = menu(&rest, &items);
         }
-        if let Some(act) = menu(&rest, &items) {
+        for i in &v.items {
+            let area = EguiPen::area(i.at);
+            let spoken = i.text.replace('\n', ", ");
+            let Some(act) = i.act else {
+                if !i.text.is_empty() {
+                    ui.allocate_rect(area, Sense::hover()).widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Label, true, &spoken));
+                }
+                design::paint(&mut pen, now, &t, i.face, &i.text, State::default(), i.at);
+                continue;
+            };
+            if i.face.look.is_label() {
+                // The list of waiting changes, which only has a menu.
+                let r = ui.allocate_rect(area, Sense::CLICK);
+                r.widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Label, true, &spoken));
+                design::paint(&mut pen, now, &t, i.face, &i.text, State::default(), i.at);
+                clicked = clicked.or(if self.job.is_none() { menu(&r, &WAITING) } else { None });
+                continue;
+            }
+            let r = ui.add_enabled_ui(i.on, |ui| ui.allocate_rect(area, Sense::click())).inner;
+            r.widget_info(|| WidgetInfo::selected(egui::accesskit::Role::Button, i.on, i.face.selected, &spoken));
+            let state = State { hot: r.hovered(), pressed: r.is_pointer_button_down_on(), focus: r.has_focus(), off: !i.on };
+            design::paint(&mut pen, now, &t, i.face, &i.text, state, i.at);
+            let r = if matches!(i.face.look, Look::Part | Look::Slice | Look::Row | Look::Tool) { r.on_hover_text(&i.text) } else { r };
+            if r.clicked() {
+                clicked = Some(act);
+            }
+            if let Act::Select(pick) = act && self.job.is_none() {
+                self.pick_menu(&r, pick, &disks);
+            }
+        }
+        if let Some(r) = v.results {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(EguiPen::area(r)), |ui| self.results(ui));
+        }
+        if let Some(act) = clicked {
             self.act(act);
         }
     }
 
-    fn tools_page(&mut self, ui: &mut Ui) {
+    fn results(&mut self, ui: &mut Ui) {
         let t = theme(ui);
-        let (note, items) = tools(self.page);
-        ui.label(RichText::new(note).color(t.muted));
-        ui.add_space(10.0);
-        let gap = 10.0;
-        let across = ((ui.available_width() + gap) / 270.0).floor().clamp(1.0, 3.0);
-        let w = (ui.available_width() - gap * (across - 1.0)) / across;
-        for line in items.chunks(across as usize) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (label, what, glyph, act) in line {
-                    let (r, clicked) = card(ui, vec2(w, 66.0), false, t.panel, &format!("{label}. {what}"));
-                    ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::CENTER_CENTER, glyph, FontId::proportional(24.0), t.accent_ink);
-                    text_at(ui, r.min + vec2(54.0, 13.0), label, 15.0, t.text, r.width() - 62.0);
-                    text_at(ui, r.min + vec2(54.0, 35.0), what, 13.0, t.muted, r.width() - 62.0);
-                    if clicked.clicked() {
-                        self.act(*act);
-                    }
-                }
-            });
-            ui.add_space(4.0);
-        }
-        if self.rows.is_empty() {
-            return;
-        }
-        // What can be done with the results shows up along with them.
-        let has = |f: fn(&Data) -> bool| self.rows.iter().any(|r| f(&r.data));
-        let action = if has(|d| matches!(d, Data::Lost(..))) {
-            Some(("Bring back selected partition", icon::ARROW_COUNTER_CLOCKWISE, Act::BringBack))
-        } else if has(|d| matches!(d, Data::Deleted(..))) {
-            Some(("Save selected files", icon::FLOPPY_DISK, Act::SaveFiles))
-        } else if has(|d| matches!(d, Data::File(_))) {
-            Some(("Move selected to Trash", icon::TRASH, Act::Trash))
-        } else {
-            None
-        };
-        if let Some((label, glyph, act)) = action {
-            ui.horizontal(|ui| {
-                if button(ui, glyph, label, t.raised, t.text) {
-                    self.act(act);
-                }
-                let all = self.rows.iter().all(|r| r.on);
-                if act != Act::BringBack && button(ui, icon::CHECK, if all { "Select none" } else { "Select all" }, t.raised, t.text) {
-                    self.rows.iter_mut().for_each(|r| r.on = !all);
-                }
-            });
-            ui.add_space(4.0);
-        }
         let mut chosen = None;
-        egui::Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.line)).corner_radius(8).inner_margin(8).show(ui, |ui| {
+        egui::Frame::new().fill(rgb(t.panel)).stroke(Stroke::new(1.0, rgb(t.line))).corner_radius(if matches!(self.settings.design, Design::Simple | Design::Hacker) { 0 } else { 8 }).inner_margin(8).show(ui, |ui| {
             egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, 22.0, self.rows.len(), |ui, range| {
                 for n in range {
                     let r = &mut self.rows[n];
-                    let text = RichText::new(&r.text).color(t.text);
+                    let text = RichText::new(&r.text).color(rgb(t.text));
                     let (line, items): (_, &[Choice]) = match r.data {
                         Data::None => (ui.label(text), &[("Copy text", icon::COPY, Act::Copy)]),
                         Data::File(_) => (ui.checkbox(&mut r.on, text), &[("Show in folder", icon::FOLDER_OPEN, Act::ShowFile), ("Copy text", icon::COPY, Act::Copy), ("Move selected to Trash", icon::TRASH, Act::Trash)]),
@@ -1023,54 +1033,6 @@ impl App {
         }
     }
 
-    fn footer(&mut self, ui: &mut Ui) {
-        let t = theme(ui);
-        ui.horizontal(|ui| {
-            ui.set_min_height(34.0);
-            let Some(job) = &self.job else {
-                if !self.status.is_empty() {
-                    ui.label(RichText::new(format!("{}  {}", icon::INFO, self.status)).color(t.muted));
-                }
-                return;
-            };
-            let (d, total) = (job.meter.done.load(Relaxed), job.meter.total.load(Relaxed));
-            let part = if total > 0 { (d as f32 / total as f32).min(1.0) } else { 0.0 };
-            ui.spinner();
-            ui.label(RichText::new(if total > 0 { format!("{}: {:.0}%", job.name, part * 100.0) } else { format!("{}…", job.name) }).color(t.muted));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if job.meter.can_cancel.load(Relaxed) && button(ui, icon::X, "Cancel", t.raised, t.text) {
-                    job.meter.cancel.store(true, Relaxed);
-                }
-                if total > 0 {
-                    ui.add(egui::ProgressBar::new(part).desired_width(ui.available_width()).desired_height(5.0).fill(t.used));
-                }
-            });
-        });
-    }
-
-    fn pending(&mut self, ui: &mut Ui) {
-        let t = theme(ui);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Waiting for Apply ({})", self.queue.steps.len())).size(15.0).color(t.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, icon::CHECK, "Apply", t.accent, Color32::WHITE) {
-                    self.apply();
-                }
-                if button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Undo last", t.raised, t.text) {
-                    self.act(Act::Undo);
-                }
-            });
-        });
-        let all = self.queue.list();
-        let mut chosen = None;
-        for s in &all[all.len().saturating_sub(4)..] {
-            chosen = chosen.or(menu(&ui.add(egui::Label::new(RichText::new(s).color(t.muted)).sense(Sense::click())), &WAITING));
-        }
-        if let Some(act) = chosen {
-            self.act(act);
-        }
-    }
-
     fn dialog(&mut self, ctx: &egui::Context) {
         let Some(mut ask) = self.ask.take() else { return };
         if let Some((n, r)) = &ask.browsing && let Ok(found) = r.try_recv() {
@@ -1084,10 +1046,10 @@ impl App {
         let shown = egui::Modal::new(egui::Id::unique(("ask", &ask.title, &ask.note))).frame(egui::Frame::window(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
             let t = theme(ui);
             ui.set_width(440.0);
-            ui.label(RichText::new(&ask.title).size(19.0).color(t.text));
+            ui.label(RichText::new(&ask.title).size(19.0).color(rgb(t.text)));
             ui.add_space(4.0);
             // What a checker prints can be long.
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| ui.label(RichText::new(&ask.note).color(t.muted)));
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| ui.label(RichText::new(&ask.note).color(rgb(t.muted))));
             ui.add_space(10.0);
             for (n, f) in ask.fields.iter_mut().enumerate() {
                 match f {
@@ -1130,9 +1092,9 @@ impl App {
             ui.add_space(6.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some((label, _)) = &ask.ok {
-                    go = button(ui, icon::CHECK, label, if ask.danger { rgb(0xB3261E) } else { t.accent }, Color32::WHITE);
+                    go = button(ui, icon::CHECK, label, if ask.danger { t.danger } else { t.accent }, if ask.danger { t.back } else { t.on_accent });
                 }
-                let r = ui.add(egui::Button::new(RichText::new(if ask.ok.is_some() { "Cancel" } else { "OK" }).color(t.text)).min_size(vec2(84.0, 34.0)));
+                let r = ui.add(egui::Button::new(RichText::new(if ask.ok.is_some() { "Cancel" } else { "OK" }).color(rgb(t.text))).min_size(vec2(84.0, 34.0)));
                 if fresh && ask.fields.is_empty() {
                     r.request_focus();
                 }
@@ -1152,6 +1114,59 @@ impl App {
     }
 }
 
+impl App {
+    /// Colours, shapes and sizes for the parts egui draws by itself, whenever they have to change.
+    fn style(&mut self, ctx: &egui::Context) {
+        let s = self.settings;
+        let dark = match s.mode { Mode::System => ctx.system_theme() == Some(egui::Theme::Dark), m => m == Mode::Dark };
+        // The layouts need this much room, so a small window limits how large everything can get.
+        let window = ctx.content_rect().size() * ctx.zoom_factor();
+        ctx.set_zoom_factor((s.size as f32 / 100.0).min((window.x / 880.0).min(window.y / 560.0)).max(0.8));
+        let id = egui::Id::NULL.with("style");
+        if ctx.data(|d| d.get_temp(id)) == Some((s, dark)) {
+            return;
+        }
+        let t = design::palette(s.design, dark);
+        ctx.data_mut(|d| {
+            d.insert_temp(id, (s, dark));
+            d.insert_temp(egui::Id::NULL, t);
+        });
+        ctx.set_theme(if t.dark { egui::Theme::Dark } else { egui::Theme::Light });
+        let round = match s.design { Design::Simple | Design::Hacker => 0, Design::Windows => 4, Design::Rusty => 6, Design::Apple => 10 };
+        ctx.all_styles_mut(|style| {
+            let family = if s.design == Design::Hacker { egui::FontFamily::Monospace } else { egui::FontFamily::Proportional };
+            for (kind, f) in style.text_styles.iter_mut() {
+                f.size = 14.0;
+                if *kind != egui::TextStyle::Monospace {
+                    f.family = family.clone();
+                }
+            }
+            style.spacing.button_padding = vec2(12.0, 6.0);
+            style.spacing.item_spacing = vec2(8.0, 6.0);
+            style.spacing.interact_size.y = 32.0;
+            let v = &mut style.visuals;
+            v.panel_fill = rgb(t.back);
+            v.window_fill = rgb(t.panel);
+            v.window_stroke = Stroke::new(1.0, rgb(t.line));
+            v.window_corner_radius = (round * 2).into();
+            v.menu_corner_radius = round.into();
+            v.extreme_bg_color = rgb(t.back);
+            v.selection.bg_fill = rgb(t.accent).gamma_multiply(0.35);
+            v.selection.stroke = Stroke::new(2.0, rgb(t.accent_ink));
+            for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                w.corner_radius = round.into();
+                w.fg_stroke = Stroke::new(1.0, rgb(t.text));
+                w.bg_stroke = Stroke::new(1.0, rgb(t.line));
+                w.weak_bg_fill = rgb(t.raised);
+                w.bg_fill = rgb(t.raised);
+                w.expansion = 0.0;
+            }
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, rgb(t.muted));
+            v.widgets.active.bg_stroke = Stroke::new(2.0, rgb(t.accent_ink));
+        });
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         if let Some(j) = &self.job {
@@ -1161,57 +1176,10 @@ impl eframe::App for App {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         }
-        let t = theme(ui);
-        let frame = |fill, x, y| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(x, y));
-        // Changing disks in the middle of a job is not possible, so nothing invites it.
-        let free = self.job.is_none();
-        egui::Panel::left("side").exact_size(184.0).resizable(false).frame(frame(t.panel, 12, 16)).show(ui, |ui| ui.add_enabled_ui(free, |ui| self.side(ui)));
-        egui::Panel::bottom("status").show_separator_line(false).frame(frame(t.back, 24, 6)).show(ui, |ui| self.footer(ui));
-        if self.page == 0 && !self.queue.steps.is_empty() {
-            egui::Panel::bottom("waiting").frame(frame(t.back, 24, 10)).show(ui, |ui| ui.add_enabled_ui(free, |ui| self.pending(ui)));
-        }
-        egui::CentralPanel::default().frame(frame(t.back, 24, 16)).show(ui, |ui| {
-            ui.add_enabled_ui(free, |ui| {
-                self.head(ui);
-                if self.page == 0 { egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.disks_page(ui)); } else { self.tools_page(ui) }
-            });
-        });
+        self.style(ui.ctx());
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.show(ui));
         let ctx = ui.ctx().clone();
         self.dialog(&ctx);
-    }
-}
-
-fn look(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    ctx.set_fonts(fonts);
-    for (which, t) in [(egui::Theme::Light, &LIGHT), (egui::Theme::Dark, &DARK)] {
-        ctx.style_mut_of(which, |s| {
-            for f in s.text_styles.values_mut() {
-                f.size = f.size.max(14.0);
-            }
-            s.spacing.button_padding = vec2(12.0, 6.0);
-            s.spacing.item_spacing = vec2(8.0, 6.0);
-            s.spacing.interact_size.y = 32.0;
-            let v = &mut s.visuals;
-            v.panel_fill = t.back;
-            v.window_fill = t.panel;
-            v.window_stroke = Stroke::new(1.0, t.line);
-            v.window_corner_radius = 10.into();
-            v.extreme_bg_color = t.back;
-            v.selection.bg_fill = t.accent.gamma_multiply(0.35);
-            v.selection.stroke = Stroke::new(2.0, t.accent_ink);
-            for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-                w.corner_radius = 6.into();
-                w.fg_stroke = Stroke::new(1.0, t.text);
-                w.bg_stroke = Stroke::new(1.0, t.line);
-                w.weak_bg_fill = t.raised;
-                w.bg_fill = t.raised;
-                w.expansion = 0.0;
-            }
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.muted);
-            v.widgets.active.bg_stroke = Stroke::new(2.0, t.accent_ink);
-        });
     }
 }
 
@@ -1220,22 +1188,20 @@ pub fn run() {
     if elevated == Ok(true) {
         return;
     }
-    let mut window = egui::ViewportBuilder::default().with_title("RustyDisk").with_app_id("rustydisk").with_inner_size([1080.0, 680.0]).with_min_inner_size([760.0, 480.0]);
+    let mut window = egui::ViewportBuilder::default().with_title("RustyDisk").with_app_id("rustydisk").with_inner_size([1080.0, 680.0]).with_min_inner_size([880.0, 560.0]);
     if let Ok(i) = eframe::icon_data::from_png_bytes(include_bytes!("../docs/images/icon.png")) {
         window = window.with_icon(i);
     }
     let options = eframe::NativeOptions { viewport: window, centered: true, ..Default::default() };
     let result = eframe::run_native("RustyDisk", options, Box::new(|cc| {
-        look(&cc.egui_ctx);
-        // Lets a debug build show the dark theme without changing the system's settings.
-        let dark = cfg!(debug_assertions) && std::env::var_os("RUSTYDISK_DARK").is_some();
-        cc.egui_ctx.options_mut(|o| {
-            o.fallback_theme = egui::Theme::Light;
-            if dark {
-                o.theme_preference = egui::ThemePreference::Dark;
-            }
-        });
-        let mut app = App { ctx: cc.egui_ctx.clone(), page: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], status: String::new(), job: None, ask: None };
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        // The same for icons between wide letters.
+        if let Some(icons) = fonts.families[&egui::FontFamily::Proportional].get(1).cloned() {
+            fonts.families.entry(egui::FontFamily::Monospace).or_default().push(icons);
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        let mut app = App { ctx: cc.egui_ctx.clone(), settings: Settings::forced().unwrap_or(load_settings()), page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], status: String::new(), job: None, ask: None };
         match elevated {
             Err(e) => app.message("RustyDisk needs administrator rights", e),
             Ok(_) => app.refresh(),

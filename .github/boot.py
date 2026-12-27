@@ -36,7 +36,7 @@ def both(img, name, seconds, *words, menu=None):
     """Old PCs and new PCs both have to start it."""
     for uefi in (False, True):
         v = VM([img], uefi=uefi, name=f"{name}-{'uefi' if uefi else 'bios'}", snapshot=True)
-        if menu: v.see(120, menu); v.key("ret")
+        if menu: v.see(120, menu, *words); v.key("ret")
         v.see(seconds, *words); v.stop()
 
 def debian():
@@ -92,6 +92,6 @@ def prove():
     img = "/mnt/prove.img"
     sh(f"sudo truncate -s 300M {img}; sudo chmod 666 {img}")
     dev = sh(f"sudo losetup -fP --show {img}")
-    assert "All 300 MB work" in sh(f"sudo target/release/examples/usb {dev[5:]} prove"), "a good drive was not recognised"
+    assert "All 300.0 MB work" in sh(f"sudo target/release/examples/usb {dev[5:]} prove"), "a good drive was not recognised"
 
 globals()[sys.argv[1]]()

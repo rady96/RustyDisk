@@ -246,6 +246,8 @@ fn write_boot_code(d: &Disk, at: u64, (disk, part): (&[u8], &[u8])) -> Res<()> {
         b[..3].copy_from_slice(&part[..3]);
         b[90..510].copy_from_slice(&part[90..510]);
         b[12 * 512..13 * 512].copy_from_slice(&part[1024..]);
+        // The spare first sector has to match, or checkers complain.
+        b.copy_within(..512, 6 * 512);
         raw.write(at, b)?;
         raw.read(0, &mut b[..4096])?;
         b[..440].copy_from_slice(disk);

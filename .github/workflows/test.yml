@@ -60,3 +60,13 @@ jobs:
       - if: matrix.part == 'app' && !cancelled()
         name: The download can be built
         run: bash .github/package.sh 0.0.0
+      - if: runner.os == 'macOS' && matrix.part == 'app' && !cancelled()
+        name: The Mac installer opens, and the app inside it runs
+        run: |
+          hdiutil attach -nobrowse dist/RustyDisk-0.0.0-macos-universal.dmg
+          ls -la /Volumes/RustyDisk; [ "$(readlink /Volumes/RustyDisk/Applications)" = /Applications ]
+          ditto /Volumes/RustyDisk/RustyDisk.app /Applications/RustyDisk.app
+          hdiutil detach /Volumes/RustyDisk
+          codesign --verify --strict /Applications/RustyDisk.app
+          /Applications/RustyDisk.app/Contents/MacOS/rustydisk --version
+          lipo -archs /Applications/RustyDisk.app/Contents/MacOS/rustydisk

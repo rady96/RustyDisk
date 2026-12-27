@@ -28,36 +28,56 @@ sudo udevadm settle
 sudo mkfs.ext4 -q -L Photos "${disk}p1"
 sudo mkfs.exfat -L SHARE "${disk}p2" > /dev/null
 mkdir "$work/mnt" && sudo mount "${disk}p1" "$work/mnt"
-export DISPLAY=:9
-Xvfb :9 -screen 0 1080x680x24 +extension GLX > /dev/null 2>&1 &
-sleep 2
-shot() { sleep 1.5; import -window root "pictures/$1.png"; }
-click() { xdotool mousemove "$1" "$2" click 1; }
-for look in light dark; do
-  dark=(); [ $look = dark ] && dark=(RUSTYDISK_DARK=1)
-  sudo env DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1 "${dark[@]}" "$app" > "pictures/log-$look.txt" 2>&1 &
-  sleep 8
+
+# session <display> <theme> <appearance>: opens the app on a screen of its own, moves around with the keyboard and takes pictures.
+session() {
+  export DISPLAY=:$1
+  Xvfb ":$1" -screen 0 1080x680x24 +extension GLX > /dev/null 2>&1 &
+  sleep 2
+  sudo env DISPLAY="$DISPLAY" LIBGL_ALWAYS_SOFTWARE=1 HOME=/root RUSTYDISK_SETTINGS="theme=$2
+appearance=$3" "$app" > "pictures/log-$2-$3.txt" 2>&1 &
+  sleep 12
   xdotool search --name RustyDisk windowmove 0 0 windowsize 1080 680 windowfocus
-  shot "$look-disks"
-  click 90 80;  shot "$look-health"
-  click 90 124; shot "$look-recover"
-  click 90 168; shot "$look-cleanup"
-  click 330 170; shot "$look-dialog"
-  xdotool key Escape
-  click 90 36; click 560 130; shot "$look-picked"
-  xdotool mousemove 560 130 click 3; shot "$look-menu"; xdotool key Escape
-  if [ $look = light ]; then
-    # Add a partition the way a person would, then check that it is really there.
-    row=$((116 + 98 * (2 + $(lsblk -dno TYPE | grep -c disk)))) # the buttons are below the last disk
-    click 966 107; click 250 $row; shot flow-1-new
-    xdotool key Return; shot flow-2-added
-    click 1010 575; shot flow-3-confirm
-    xdotool key shift+Tab; xdotool key Return; sleep 6; shot flow-4-done
-    sudo udevadm settle
-    lsblk -no NAME,FSTYPE "$disk" | tee pictures/flow.txt
-    [ "$(lsblk -no FSTYPE "${disk}p3")" = ext4 ]
-  fi
-  sudo pgrep -x rustydisk
-  sudo pkill -x rustydisk
-  sleep 1
+  shot() { sleep 2; import -window root "pictures/$name-$1.png"; }
+  local name=$2-$3
+  shot disks
+  xdotool key --delay 150 Tab Tab Tab Tab Return; shot cleanup
+  xdotool key --delay 150 Tab Return; shot boot
+  xdotool key --delay 150 Tab Return; shot settings
+}
+click() { xdotool mousemove "$1" "$2" click 1; }
+n=20
+for look in "Apple Light" "Apple Dark" "Windows Light" "Simple Light" "Hacker Dark" "RustyDisk Dark"; do
+  ( session $((n)) $look ) &
+  n=$((n + 1))
+  [ $((n % 3)) = 2 ] && { sleep 40; sudo pkill -x rustydisk; }
 done
+sleep 1
+
+session 40 RustyDisk Light
+name=RustyDisk-Light
+xdotool key --delay 150 shift+Tab shift+Tab shift+Tab shift+Tab shift+Tab Return
+click 560 112; shot picked
+xdotool mousemove 560 112 click 3; shot menu; xdotool key Escape
+# Add a partition the way a person would, then check that it is really there.
+row=$((125 + 98 * (2 + $(lsblk -dno TYPE | grep -c disk)))) # the buttons are below the last disk
+click 966 112; click 260 $row; shot flow-1-new
+xdotool key Return; shot flow-2-added
+click 1000 575; shot flow-3-confirm
+xdotool key shift+Tab; xdotool key Return; sleep 6; shot flow-4-done
+sudo udevadm settle
+lsblk -no NAME,FSTYPE "$disk" | tee pictures/flow.txt
+[ "$(lsblk -no FSTYPE "${disk}p3")" = ext4 ]
+# Choose another theme and start again: it has to be remembered.
+sudo pkill -x rustydisk; sleep 1
+sudo env DISPLAY=:40 LIBGL_ALWAYS_SOFTWARE=1 "$app" > pictures/log-kept.txt 2>&1 & sleep 8
+xdotool search --name RustyDisk windowmove 0 0 windowsize 1080 680 windowfocus
+xdotool key --delay 150 Tab Tab Tab Tab Tab Tab Return; sleep 1
+xdotool key --delay 150 Tab Tab Tab Tab Tab Tab Tab Return; shot kept-1
+sudo pkill -x rustydisk; sleep 1
+sudo env DISPLAY=:40 LIBGL_ALWAYS_SOFTWARE=1 "$app" >> pictures/log-kept.txt 2>&1 & sleep 8
+shot kept-2
+sudo cat "$HOME/.config/rustydisk/settings" | tee pictures/kept.txt
+grep -q "theme=Hacker" pictures/kept.txt
+sudo pgrep -x rustydisk
+sudo pkill -x rustydisk

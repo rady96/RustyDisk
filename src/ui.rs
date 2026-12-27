@@ -1,14 +1,14 @@
 //! The main window. `view` describes every control for the current state; `render` makes the window match.
 use crate::{
     dialog::{self, Field, ask, message},
-    draw::{self, Look, px},
+    draw::{self, px},
 };
 use rustydisk::{
-    COFFEE,
+    COFFEE, SOURCE,
     copy,
+    design::{self, Back, Body, Button, DiskRow, Disks, Item, Options, Page, PartRow, Settings, Tools},
     disk::{Disk, Style, snapshot, wide},
     files,
-    glass::HEIGHT,
     layout::{MIB, Span, gaps, human},
     maker,
     apply::{guard, unfinished},
@@ -28,15 +28,13 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Gdi::*, GdiPlus::{GdiplusStartup, GdiplusStartupInput}},
-    System::{Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode}, LibraryLoader::GetModuleHandleW},
+    System::{Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode}, LibraryLoader::GetModuleHandleW, Registry::*},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::IsUserAnAdmin, WindowsAndMessaging::*},
 };
 
 const WM_JOB_DONE: u32 = WM_APP + 1;
 const FIRST_ID: i32 = 1000;
-/// Width of the menu on the left.
-const SIDE: i32 = 184;
-const PAGES: [&str; 5] = ["Disks", "Health", "Recover", "Clean up", "Boot"];
+const PAGES: [&str; 6] = ["Disks", "Health", "Recover", "Clean up", "Boot", "Settings"];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Pick {
@@ -47,7 +45,7 @@ enum Pick {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
-    None, Page(usize), Coffee, Refresh, Select(Pick), Scroll(i32), Undo, UndoAll, Waiting, Apply, Cancel,
+    Page(usize), Set(Settings), Source, Coffee, Refresh, Select(Pick), Scroll(i32), Undo, UndoAll, Waiting, Apply, Cancel,
     New, Resize, Extend, Split, Move, Format, Letter, Delete, Wipe, Active, Check, ToNtfs, Open,
     SetUp, FormatDisk, Erase, Clone, Backup, Restore, Iso, ToGpt, NewVirtual, Attach, Detach,
     Health, Speed, Surface, Optimize, Weekly, BitStatus, BitOn, BitOff,
@@ -57,13 +55,15 @@ enum Act {
 }
 
 /// The icon for an action, from Windows' own icon font.
-fn icon(act: Act) -> u16 {
-    match act {
+fn icon(act: Act) -> char {
+    let code: u16 = match act {
         Act::Page(0) | Act::Select(Pick::Disk(_)) => 0xEDA2,
         Act::Page(1) | Act::Health => 0xE95E,
         Act::Page(2) => 0xE81C,
         Act::Page(3) | Act::Junk | Act::Format | Act::FormatDisk => 0xEA99,
-        Act::Page(_) => 0xE7E8,
+        Act::Page(4) => 0xE7E8,
+        Act::Page(_) => 0xE713,
+        Act::Source => 0xE774,
         Act::Coffee => 0xEC32,
         Act::Refresh => 0xE72C,
         Act::Scroll(-1) => 0xE70E,
@@ -108,19 +108,17 @@ fn icon(act: Act) -> u16 {
         Act::GetIso => 0xE896,
         Act::Sums => 0xE8D7,
         Act::Prove => 0xE9D9,
-        Act::None | Act::Waiting | Act::Select(_) => 0,
-    }
+        Act::Set(_) | Act::Waiting | Act::Select(_) => 0,
+    };
+    char::from_u32(code as u32).unwrap_or_default()
 }
 
-struct Spec {
-    look: Look,
-    icon: u16,
-    text: String,
-    act: Act,
-    at: [i32; 4],
-    selected: bool,
-    full: u8,
-    on: bool,
+fn dangerous(act: Act) -> bool {
+    matches!(act, Act::Erase | Act::Wipe | Act::Delete | Act::Shred | Act::FormatDisk)
+}
+
+fn button(name: &'static str, act: Act) -> Button<Act> {
+    (name, icon(act), act, dangerous(act))
 }
 
 enum Data {
@@ -144,7 +142,7 @@ struct App {
     hwnd: HWND,
     list: HWND,
     controls: Vec<(HWND, bool)>,
-    specs: Vec<Spec>,
+    specs: Vec<Item<Act>>,
     page: usize,
     scroll: usize,
     disks: Vec<Disk>,
@@ -317,191 +315,96 @@ fn part_name(d: &Disk, at: u64) -> String {
     }
 }
 
-/// Every control for the current state, in Tab order, and where the results list goes.
-fn view(a: &App, width: i32, height: i32) -> (Vec<Spec>, Option<[i32; 4]>) {
-    let mut out: Vec<Spec> = Vec::new();
-    let (pad, right) = (px(SIDE + 24), width - px(24));
+/// What is on the page now. The design decides where it goes and how it looks.
+fn page(a: &App) -> Page<Act> {
     let busy = a.job.is_some();
-    let add = |out: &mut Vec<Spec>, look, text: &str, act, at, on| out.push(Spec { look, icon: icon(act), text: text.into(), act, at, selected: false, full: 0, on });
-    for (i, name) in PAGES.iter().enumerate() {
-        add(&mut out, Look::Tab, name, Act::Page(i), [px(12), px(16) + i as i32 * px(44), px(SIDE - 24), px(40)], !busy || a.job.as_deref() == Some(READING));
-        out.last_mut().unwrap().selected = a.page == i;
-    }
+    let (done, total) = (DONE.load(Relaxed), TOTAL.load(Relaxed));
+    let percent = (busy && total > 0).then(|| (done.min(total) * 100 / total) as u8);
     // The recovery system has no web browser.
-    if !tools::in_rescue() {
-        add(&mut out, Look::Glass, "Buy me a coffee", Act::Coffee, [px(12), height - px(HEIGHT + 12), px(SIDE - 24), px(HEIGHT)], true);
-    }
-    add(&mut out, Look::Head, PAGES[a.page], Act::None, [pad, px(16), px(240), px(36)], true);
-    // Room for the words, the icon and the edges.
-    let wide_enough = |name: &str| draw::text_width(a.hwnd, name) + px(16 + 8 + 28);
-    let rw = wide_enough("Refresh");
-    add(&mut out, Look::Button, "Refresh", Act::Refresh, [right - rw, px(17), rw, px(34)], !busy);
-
-    let disks = a.queue.result(&a.disks);
-    let steps = &a.queue.steps;
-    let bottom = height - px(56);
-    // Status line, with Cancel while something runs.
-    let status = match &a.job {
-        Some(name) => {
-            let (d, t) = (DONE.load(Relaxed), TOTAL.load(Relaxed));
-            if t > 0 { format!("{name}: {}%", d.min(t) * 100 / t) } else { format!("{name}...") }
+    let rescue = tools::in_rescue();
+    let body = match a.page {
+        0 => Body::Disks(disks_body(a)),
+        5 => Body::Options(Options {
+            now: draw::SETTINGS.get(), change: Act::Set, links: if rescue { vec![] } else { vec![button("Open RustyDisk on GitHub", Act::Source)] },
+            about: concat!("RustyDisk ", env!("CARGO_PKG_VERSION"), ". Free and open source.").into(),
+        }),
+        n => {
+            let (note, tools) = tools_on(n);
+            // The recovery system lacks what these need.
+            let missing = |a: &Act| rescue && matches!(a, Act::Health | Act::Optimize | Act::Weekly | Act::MakeRescue | Act::GetIso);
+            // What can be done with the results shows up along with them.
+            let of = |f: fn(&Data) -> bool, b: Button<Act>| a.rows.iter().any(|r| f(&r.1)).then_some(b);
+            Body::Tools(Tools {
+                note, tools: tools.iter().filter(|t| !missing(&t.2)).map(|t| (t.0, t.1, icon(t.2), t.2)).collect(), results: !a.rows.is_empty(),
+                chosen: [
+                    of(|d| matches!(d, Data::Lost(..)), button("Bring back selected partition", Act::BringBack)), of(|d| matches!(d, Data::Deleted(..)), button("Save selected files", Act::SaveFiles)),
+                    of(|d| matches!(d, Data::File(_)), button("Recycle selected", Act::Recycle)),
+                ].into_iter().flatten().collect(),
+            })
         }
-        None => a.status.clone(),
     };
-
-    // Buttons that wrap onto new lines; returns where the next thing can start.
-    let flow = |out: &mut Vec<Spec>, mut y: i32, items: &[(&str, Act)]| {
-        let mut x = pad;
-        for (name, act) in items {
-            let w = wide_enough(name);
-            if x + w > right && x > pad {
-                x = pad;
-                y += px(42);
-            }
-            let look = if matches!(act, Act::Erase | Act::Wipe | Act::Delete | Act::Shred | Act::FormatDisk) { Look::Danger } else { Look::Button };
-            add(out, look, name, *act, [x, y, w, px(34)], !busy);
-            x += w + px(8);
-        }
-        y + px(42)
-    };
-    let mut list = None;
-    if a.page == 0 {
-        let pending = if steps.is_empty() { 0 } else { px(52) + steps.len().min(4) as i32 * px(20) };
-        let actions = px(150);
-        let row = px(98);
-        let fit = ((bottom - pending - actions - px(68)) / row).max(1) as usize;
-        let first = a.scroll.min(disks.len().saturating_sub(fit));
-        let mut y = px(68);
-        for d in disks.iter().skip(first).take(fit) {
-            let style = match d.style { Style::Gpt => "GPT", Style::Mbr => "MBR", Style::Raw => "Not set up" };
-            let card = px(244);
-            add(&mut out, Look::Disk, &format!("Disk {}\n{}\n{}  {style}", d.index, d.model, human(d.size)), Act::Select(Pick::Disk(d.index)), [pad, y, card, row - px(10)], true);
-            out.last_mut().unwrap().selected = a.pick == Some(Pick::Disk(d.index));
-            // Partitions and free space, in disk order.
-            let mut items: Vec<(Span, bool)> = d.parts.iter().map(|p| (p.span, true)).collect();
-            items.extend(gaps(d.usable, &d.spans()).into_iter().map(|g| (g, false)));
-            items.sort_by_key(|i| i.0.start);
-            // A lone 1 MB remainder is only alignment slack.
-            items.retain(|i| i.1 || i.0.len > MIB);
-            let (left, gap) = (pad + card + px(8), px(4));
-            let room = right - left - gap * (items.len() as i32 - 1).max(0);
-            for ((span, real), (off, w)) in items.iter().zip(widths(&items, room, px(120))) {
-                let at = [left + off.0 + gap * off.1, y, w, row - px(10)];
-                let pick = if *real { Pick::Part(d.index, span.start) } else { Pick::Gap(d.index, *span) };
-                let vol = d.parts.iter().find(|p| p.span.start == span.start).and_then(|p| p.vol.as_ref()).filter(|_| *real);
-                let text = if *real {
-                    let fs = vol.map(|v| v.fs.as_str()).unwrap_or("");
-                    let free = vol.filter(|v| v.total > 0).map(|v| format!("\n{} free", human(v.free))).unwrap_or_default();
-                    format!("{}\n{} {fs}{free}", part_name(d, span.start), human(span.len))
-                } else {
-                    format!("Unallocated\n{}", human(span.len))
-                };
-                add(&mut out, if *real { Look::Part } else { Look::Gap }, &text, Act::Select(pick), at, true);
-                let s = out.last_mut().unwrap();
-                s.selected = a.pick == Some(pick);
-                s.full = vol.filter(|v| v.total > 0).map_or(0, |v| ((v.total - v.free) * 100 / v.total) as u8);
-            }
-            y += row;
-        }
-        if disks.len() > fit {
-            let w = wide_enough("Earlier disks");
-            add(&mut out, Look::Button, "Earlier disks", Act::Scroll(-1), [pad, y, w, px(28)], first > 0);
-            add(&mut out, Look::Button, "More disks", Act::Scroll(1), [pad + w + px(8), y, w, px(28)], first + fit < disks.len());
-            y += px(36);
-        }
-        let (title, items) = actions_for(a.pick, &disks);
-        add(&mut out, Look::Title, &title, Act::None, [pad, y + px(8), right - pad, px(24)], true);
-        flow(&mut out, y + px(40), &items);
-        if !steps.is_empty() {
-            let y = bottom - pending;
-            add(&mut out, Look::Title, &format!("Waiting for Apply ({})", steps.len()), Act::Waiting, [pad, y, px(300), px(34)], true);
-            let all = a.queue.list();
-            let shown = all[all.len().saturating_sub(4)..].join("\n");
-            add(&mut out, Look::Text, &shown, Act::Waiting, [pad, y + px(38), right - pad, steps.len().min(4) as i32 * px(20)], true);
-            let w = px(124);
-            add(&mut out, Look::Button, "Undo last", Act::Undo, [right - 2 * w - px(8), y, w, px(34)], !busy);
-            add(&mut out, Look::Primary, "Apply", Act::Apply, [right - w, y, w, px(34)], !busy);
-        }
-    } else {
-        // Each tool's name, and what it does.
-        let (note, items): (&str, &[(&str, &str, Act)]) = match a.page {
-            1 => ("Check drives, measure speed and manage encryption.", &[
-                ("Drive health", "Temperature, wear and errors", Act::Health), ("Speed test", "How fast a disk reads", Act::Speed),
-                ("Surface test", "Reads a whole disk to find bad spots", Act::Surface), ("Optimize a drive", "Defragments or trims it", Act::Optimize),
-                ("Weekly optimizing", "Every drive, Sundays at 3:00", Act::Weekly), ("BitLocker status", "Which drives are encrypted", Act::BitStatus),
-                ("Turn BitLocker on", "Encrypts a drive", Act::BitOn), ("Turn BitLocker off", "Removes a drive's encryption", Act::BitOff),
-            ]),
-            2 => ("Stop using a drive as soon as you notice something is missing. Save recovered files to a different one.", &[
-                ("Find lost partitions", "Searches a disk's unallocated space", Act::Lost), ("Find deleted files", "Searches an NTFS drive", Act::Undelete),
-            ]),
-            3 => ("See what takes up space. Deleted files go to the Recycle Bin, except when shredded.", &[
-                ("Space by folder", "What takes up the most room", Act::Space), ("Largest files", "The 200 biggest in a folder", Act::Large),
-                ("Duplicate files", "Extra copies of the same file", Act::Duplicates), ("Junk files", "Temporary files over a day old", Act::Junk),
-                ("Move a folder", "To another drive, leaving a link", Act::MoveFolder), ("Shred a file", "Overwrites it, then deletes it", Act::Shred),
-            ]),
-            _ => ("Make USB drives that a PC can start from, and repair how a PC starts.", &[
-                ("Make bootable USB", "From a Windows or Linux ISO file", Act::MakeUsb), ("Get an ISO", "Official Windows and Linux downloads", Act::GetIso),
-                ("Check an ISO", "Its MD5, SHA-1, SHA-256 and SHA-512", Act::Sums), ("Test a USB drive", "Finds bad spots and fake sizes", Act::Prove),
-                ("Make rescue USB", "Starts a PC straight into RustyDisk", Act::MakeRescue), ("Repair startup files", "Writes them again", Act::RepairBoot),
-                ("Firmware boot entries", "What this PC can start from", Act::BootEntries),
-            ]),
-        };
-        add(&mut out, Look::Text, note, Act::None, [pad, px(54), right - pad, px(24)], true);
-        // The recovery system lacks what these need.
-        let missing = |a: &Act| matches!(a, Act::Health | Act::Optimize | Act::Weekly | Act::MakeRescue);
-        let (gap, tall) = (px(10), px(66));
-        let across = ((right - pad + gap) / px(270)).clamp(1, 3);
-        let w = (right - pad - gap * (across - 1)) / across;
-        let mut n = 0;
-        for (name, what, act) in items.iter().filter(|i| !tools::in_rescue() || !missing(&i.2)) {
-            add(&mut out, Look::Tool, &format!("{name}\n{what}"), *act, [pad + n % across * (w + gap), px(90) + n / across * (tall + gap), w, tall], !busy);
-            n += 1;
-        }
-        let mut y = px(90) + (n + across - 1) / across * (tall + gap) + px(6);
-        // What can be done with the results shows up along with them.
-        let of = |f: fn(&Data) -> bool| a.rows.iter().any(|r| f(&r.1));
-        let mut chosen = vec![];
-        if of(|d| matches!(d, Data::Lost(..))) {
-            chosen.push(("Bring back selected partition", Act::BringBack));
-        }
-        if of(|d| matches!(d, Data::Deleted(..))) {
-            chosen.push(("Save selected files", Act::SaveFiles));
-        }
-        if of(|d| matches!(d, Data::File(_))) {
-            chosen.push(("Recycle selected", Act::Recycle));
-        }
-        if !chosen.is_empty() {
-            y = flow(&mut out, y, &chosen);
-        }
-        list = (!a.rows.is_empty()).then_some([pad, y, right - pad, (bottom - y).max(px(40))]);
+    Page {
+        tabs: PAGES.iter().enumerate().map(|(i, name)| (*name, icon(Act::Page(i)), Act::Page(i))).collect(), tab: a.page, tabs_on: !busy || a.job.as_deref() == Some(READING),
+        coffee: (!rescue).then(|| button("Buy me a coffee", Act::Coffee)), refresh: button("Refresh", Act::Refresh), body,
+        status: match (&a.job, percent) { (Some(name), Some(p)) => format!("{name}: {p}%"), (Some(name), None) => format!("{name}..."), _ => a.status.clone() },
+        status_icon: if busy { '\u{E9F5}' } else if a.status.is_empty() { '\0' } else { '\u{E946}' },
+        busy, done: percent, cancel: (busy && CAN_CANCEL.load(Relaxed)).then(|| button("Cancel", Act::Cancel)),
     }
-    let room = right - pad - if busy { px(120) } else { 0 };
-    add(&mut out, Look::Text, &status, Act::None, [pad, height - px(38), room, px(28)], true);
-    out.last_mut().unwrap().icon = if busy { 0xE9F5 } else if status.is_empty() { 0 } else { 0xE946 };
-    let (d, t) = (DONE.load(Relaxed), TOTAL.load(Relaxed));
-    if busy && t > 0 {
-        add(&mut out, Look::Bar, "", Act::None, [pad, height - px(46), room, px(5)], true);
-        out.last_mut().unwrap().full = (d.min(t) * 100 / t) as u8;
-    }
-    if busy && CAN_CANCEL.load(Relaxed) {
-        add(&mut out, Look::Button, "Cancel", Act::Cancel, [right - px(108), height - px(44), px(108), px(34)], true);
-    }
-    (out, list)
 }
 
-/// Shares `room` between items by size, but gives each at least `least`. Returns ((offset, index), width).
-fn widths(items: &[(Span, bool)], room: i32, least: i32) -> Vec<((i32, i32), i32)> {
-    let n = items.len() as i32;
-    let least = least.min(room / n.max(1)).max(1);
-    let total: f64 = items.iter().map(|i| i.0.len as f64).sum::<f64>().max(1.0);
-    let spare = (room - least * n).max(0) as f64;
-    let mut at = 0;
-    items.iter().enumerate().map(|(i, s)| {
-        let w = least + (spare * s.0.len as f64 / total) as i32;
-        let r = ((at, i as i32), w);
-        at += w;
-        r
-    }).collect()
+fn disks_body(a: &App) -> Disks<Act> {
+    let disks = a.queue.result(&a.disks);
+    let rows = disks.iter().map(|d| {
+        // Partitions and free space, in disk order. A lone 1 MB remainder is only alignment slack.
+        let mut items: Vec<(Span, bool)> = d.parts.iter().map(|p| (p.span, true)).collect();
+        items.extend(gaps(d.usable, &d.spans()).into_iter().filter(|g| g.len > MIB).map(|g| (g, false)));
+        items.sort_by_key(|i| i.0.start);
+        let style = match d.style { Style::Gpt => "GPT", Style::Mbr => "MBR", Style::Raw => "Not set up" };
+        DiskRow {
+            name: format!("Disk {}", d.index), model: d.model.clone(), info: format!("{}  {style}", human(d.size)), icon: icon(Act::Page(0)), selected: a.pick == Some(Pick::Disk(d.index)), act: Act::Select(Pick::Disk(d.index)),
+            parts: items.into_iter().map(|(span, real)| {
+                let pick = if real { Pick::Part(d.index, span.start) } else { Pick::Gap(d.index, span) };
+                let vol = d.parts.iter().find(|p| real && p.span.start == span.start).and_then(|p| p.vol.as_ref());
+                let sized = vol.filter(|v| v.total > 0);
+                PartRow {
+                    title: if real { part_name(d, span.start) } else { "Unallocated".into() }, fs: vol.map(|v| v.fs.clone()).unwrap_or_default(), len: span.len, size: human(span.len),
+                    free: sized.map(|v| format!("{} free", human(v.free))).unwrap_or_default(), full: sized.map_or(0, |v| (v.total.saturating_sub(v.free) * 100 / v.total) as u8),
+                    empty: !real, selected: a.pick == Some(pick), act: Act::Select(pick),
+                }
+            }).collect(),
+        }
+    }).collect();
+    let (picked, actions) = actions_for(a.pick, &disks);
+    Disks {
+        rows, scroll: a.scroll, earlier: button("Earlier disks", Act::Scroll(-1)), later: button("More disks", Act::Scroll(1)), picked, actions: actions.into_iter().map(|(name, act)| button(name, act)).collect(),
+        waiting: if a.queue.steps.is_empty() { vec![] } else { a.queue.list() }, wait: Act::Waiting, undo: button("Undo last", Act::Undo), apply: button("Apply", Act::Apply),
+    }
+}
+
+/// What a page is for, and each tool's name and what it does.
+fn tools_on(page: usize) -> (&'static str, &'static [(&'static str, &'static str, Act)]) {
+    match page {
+        1 => ("Check drives, measure speed and manage encryption.", &[
+            ("Drive health", "Temperature, wear and errors", Act::Health), ("Speed test", "How fast a disk reads", Act::Speed),
+            ("Surface test", "Reads a whole disk to find bad spots", Act::Surface), ("Optimize a drive", "Defragments or trims it", Act::Optimize),
+            ("Weekly optimizing", "Every drive, Sundays at 3:00", Act::Weekly), ("BitLocker status", "Which drives are encrypted", Act::BitStatus),
+            ("Turn BitLocker on", "Encrypts a drive", Act::BitOn), ("Turn BitLocker off", "Removes a drive's encryption", Act::BitOff),
+        ]),
+        2 => ("Stop using a drive as soon as you notice something is missing. Save recovered files to a different one.", &[
+            ("Find lost partitions", "Searches a disk's unallocated space", Act::Lost), ("Find deleted files", "Searches an NTFS drive", Act::Undelete),
+        ]),
+        3 => ("See what takes up space. Deleted files go to the Recycle Bin, except when shredded.", &[
+            ("Space by folder", "What takes up the most room", Act::Space), ("Largest files", "The 200 biggest in a folder", Act::Large),
+            ("Duplicate files", "Extra copies of the same file", Act::Duplicates), ("Junk files", "Temporary files over a day old", Act::Junk),
+            ("Move a folder", "To another drive, leaving a link", Act::MoveFolder), ("Shred a file", "Overwrites it, then deletes it", Act::Shred),
+        ]),
+        _ => ("Make USB drives that a PC can start from, and repair how a PC starts.", &[
+            ("Make bootable USB", "From a Windows or Linux ISO file", Act::MakeUsb), ("Get an ISO", "Official Windows and Linux downloads", Act::GetIso),
+            ("Check an ISO", "Its MD5, SHA-1, SHA-256 and SHA-512", Act::Sums), ("Test a USB drive", "Finds bad spots and fake sizes", Act::Prove),
+            ("Make rescue USB", "Starts a PC straight into RustyDisk", Act::MakeRescue), ("Repair startup files", "Writes them again", Act::RepairBoot),
+            ("Firmware boot entries", "What this PC can start from", Act::BootEntries),
+        ]),
+    }
 }
 
 fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str, Act)>) {
@@ -570,10 +473,25 @@ fn render() {
     let (hwnd, list, mut controls) = with(|a| (a.hwnd, a.list, mem::take(&mut a.controls)));
     let mut r: RECT = unsafe { mem::zeroed() };
     unsafe { GetClientRect(hwnd, &mut r) };
-    let (specs, list_at) = with(|a| view(a, r.right, r.bottom));
+    let scale = draw::scale();
+    let pixels = |r: design::Rect| {
+        let at = |v: f32| (v * scale).round() as i32;
+        [at(r[0]), at(r[1]), at(r[0] + r[2]) - at(r[0]), at(r[1] + r[3]) - at(r[1])]
+    };
+    let v = unsafe {
+        let mut pen = draw::GdiPen { dc: GetDC(hwnd), from: [0, 0] };
+        let v = design::arrange(draw::SETTINGS.get().design, &with(|a| page(a)), r.right as f32 / scale, r.bottom as f32 / scale, &mut pen);
+        ReleaseDC(hwnd, pen.dc);
+        v
+    };
+    let (specs, list_at) = (v.items, v.results.map(pixels));
+    let moved = draw::BACK.with_borrow_mut(|b: &mut Vec<Back>| mem::replace(b, v.back) != *b);
     unsafe {
+        if moved {
+            RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
         for (i, s) in specs.iter().enumerate() {
-            let label = s.look.is_label();
+            let (label, at) = (s.face.look.is_label(), pixels(s.at));
             if controls.get(i).is_some_and(|c| c.1 != label) {
                 controls.drain(i..).for_each(|c| { DestroyWindow(c.0); });
             }
@@ -581,14 +499,14 @@ fn render() {
                 let style = if label { draw::SS_OWNERDRAW } else { WS_TABSTOP | BS_OWNERDRAW as u32 };
                 // Arrow keys stay within the menu, or within the page.
                 let group = if i == 0 || i == PAGES.len() || i == PAGES.len() + 1 { WS_GROUP } else { 0 };
-                let c = dialog::child(hwnd, if label { "STATIC" } else { "BUTTON" }, "", style | group, s.at, FIRST_ID + i as i32);
+                let c = dialog::child(hwnd, if label { "STATIC" } else { "BUTTON" }, "", style | group, at, FIRST_ID + i as i32);
                 if !label {
                     draw::track_hover(c);
                 }
                 controls.push((c, label));
             }
             let c = controls[i].0;
-            let look = draw::pack(s.look, s.selected, s.full, s.icon);
+            let look = s.face.pack() as isize;
             let mut old: RECT = mem::zeroed();
             GetWindowRect(c, &mut old);
             MapWindowPoints(ptr::null_mut(), hwnd, &mut old as *mut _ as *mut POINT, 2);
@@ -600,8 +518,8 @@ fn render() {
             if (IsWindowEnabled(c) != 0) != s.on {
                 EnableWindow(c, s.on as _);
             }
-            if [old.left, old.top, old.right - old.left, old.bottom - old.top] != s.at {
-                SetWindowPos(c, ptr::null_mut(), s.at[0], s.at[1], s.at[2], s.at[3], SWP_NOZORDER | SWP_NOACTIVATE);
+            if [old.left, old.top, old.right - old.left, old.bottom - old.top] != at {
+                SetWindowPos(c, ptr::null_mut(), at[0], at[1], at[2], at[3], SWP_NOZORDER | SWP_NOACTIVATE);
                 InvalidateRect(c, ptr::null(), 0);
             } else if changed {
                 InvalidateRect(c, ptr::null(), 0);
@@ -739,10 +657,9 @@ fn act(what: Act) {
         return message(hwnd, "Apply or undo the waiting changes first.", true);
     }
     match (what, pick) {
-        (Act::None, _) => {}
-        (Act::Coffee, _) => {
-            explorer(hwnd, COFFEE.as_ref(), false);
-        }
+        (Act::Coffee, _) => explorer(hwnd, COFFEE.as_ref(), false),
+        (Act::Source, _) => explorer(hwnd, SOURCE.as_ref(), false),
+        (Act::Set(s), _) => change_settings(hwnd, s),
         (Act::Page(p), _) => {
             with(|a| {
                 a.page = p;
@@ -1171,10 +1088,11 @@ fn context(hwnd: HWND, source: HWND, at: Option<POINT>) {
         } else {
             let mut p = place;
             ScreenToClient(hwnd, &mut p);
-            let inside = |s: &Spec| (s.at[0]..s.at[0] + s.at[2]).contains(&p.x) && (s.at[1]..s.at[1] + s.at[3]).contains(&p.y);
+            let p = [p.x as f32 / draw::scale(), p.y as f32 / draw::scale()];
+            let inside = |s: &Item<Act>| (0..2).all(|k| (s.at[k]..s.at[k] + s.at[k + 2]).contains(&p[k]));
             let hit = with(|a| match at {
-                Some(_) => a.specs.iter().rev().find(|s| inside(s)).map(|s| s.act),
-                None => a.controls.iter().position(|c| c.0 == source).map(|i| a.specs[i].act),
+                Some(_) => a.specs.iter().rev().find(|s| inside(s)).and_then(|s| s.act),
+                None => a.controls.iter().position(|c| c.0 == source).and_then(|i| a.specs[i].act),
             });
             match hit {
                 Some(Act::Select(pick)) => {
@@ -1204,7 +1122,7 @@ fn context(hwnd: HWND, source: HWND, at: Option<POINT>) {
             }
         }
     }
-    let shown: Vec<draw::Item> = items.iter().map(|(name, a)| draw::Item { icon: icon(*a), text: (*name).into(), danger: matches!(a, Act::Erase | Act::Wipe | Act::Delete | Act::FormatDisk) }).collect();
+    let shown: Vec<draw::Item> = items.iter().map(|(name, a)| draw::Item { icon: icon(*a), text: (*name).into(), danger: dangerous(*a) }).collect();
     if let Some(n) = draw::menu(hwnd, place, &shown) {
         act(items[n].1);
     }
@@ -1238,13 +1156,52 @@ fn apply(hwnd: HWND) {
     });
 }
 
+const KEY: &str = r"Software\RustyDisk";
+
+fn load_settings() -> Settings {
+    let mut text = [0u16; 200];
+    let mut size = mem::size_of_val(&text) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(KEY).as_ptr(), wide("Settings").as_ptr(), RRF_RT_REG_SZ, ptr::null_mut(), text.as_mut_ptr() as *mut _, &mut size) };
+    let text = if r == 0 { String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1)]) } else { String::new() };
+    Settings::forced().unwrap_or(Settings::read(&text))
+}
+
+fn change_settings(hwnd: HWND, s: Settings) {
+    draw::SETTINGS.set(s);
+    let text = wide(&s.write());
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(KEY).as_ptr(), wide("Settings").as_ptr(), REG_SZ, text.as_ptr() as *const _, text.len() as u32 * 2) };
+    with(|a| a.status = if r == 0 { String::new() } else { "This choice could not be saved, so it lasts until you close RustyDisk.".into() });
+    restyle(hwnd);
+    keep_size(hwnd);
+}
+
+/// Draws everything again in the current design.
+fn restyle(hwnd: HWND) {
+    draw::refresh(hwnd);
+    draw::style_field(with(|a| a.list), false);
+    render();
+    unsafe { RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN) };
+}
+
+/// Larger text needs a larger window.
+fn keep_size(hwnd: HWND) {
+    unsafe {
+        let mut r: RECT = mem::zeroed();
+        GetWindowRect(hwnd, &mut r);
+        let (w, h) = ((r.right - r.left).max(px(900)), (r.bottom - r.top).max(px(600)));
+        if IsZoomed(hwnd) == 0 && [w, h] != [r.right - r.left, r.bottom - r.top] {
+            SetWindowPos(hwnd, ptr::null_mut(), 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ready = APP.with(|a| a.try_borrow().is_ok_and(|a| a.is_some()));
     unsafe {
         match msg {
             WM_DRAWITEM => {
                 let d = &*(lp as *const DRAWITEMSTRUCT);
-                if d.CtlType == ODT_MENU { draw::draw_menu(d) } else { draw::draw_item(d) }
+                if d.CtlType == ODT_MENU { draw::draw_menu(d) } else { draw::draw_item(d, true) }
                 1
             }
             WM_MEASUREITEM => {
@@ -1258,14 +1215,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 0
             }
             WM_ERASEBKGND => {
-                let mut r = mem::zeroed();
-                GetClientRect(h, &mut r);
-                let t = draw::THEME.get();
-                draw::fill(wp as HDC, &r, t.back);
-                r.right = px(SIDE);
-                draw::fill(wp as HDC, &r, t.panel);
-                r.left = r.right - 1;
-                draw::fill(wp as HDC, &r, t.line);
+                draw::background(h, wp as HDC);
                 1
             }
             WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => draw::field_colors(wp as HDC),
@@ -1275,21 +1225,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_GETMINMAXINFO => {
                 let m = &mut *(lp as *mut MINMAXINFO);
-                m.ptMinTrackSize = POINT { x: px(880), y: px(560) };
+                m.ptMinTrackSize = POINT { x: px(900), y: px(600) };
                 0
             }
             WM_DPICHANGED if ready => {
-                draw::refresh(h, (wp & 0xFFFF) as u32);
-                draw::style_field(with(|a| a.list), false);
+                restyle(h);
                 let r = &*(lp as *const RECT);
                 SetWindowPos(h, ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
                 0
             }
             WM_SETTINGCHANGE if ready => {
-                draw::refresh(h, draw::DPI.get());
-                draw::style_field(with(|a| a.list), false);
-                RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+                restyle(h);
                 0
             }
             WM_TIMER if ready => {
@@ -1312,8 +1258,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                         SendMessageW(f, BM_CLICK, 0, 0);
                     }
                 } else if id >= FIRST_ID {
-                    let what = with(|a| a.specs.get((id - FIRST_ID) as usize).map(|s| s.act));
-                    act(what.unwrap_or(Act::None));
+                    let what = with(|a| a.specs.get((id - FIRST_ID) as usize).and_then(|s| s.act));
+                    if let Some(what) = what {
+                        act(what);
+                    }
                 }
                 0
             }
@@ -1346,11 +1294,11 @@ pub fn run() {
         wc.hIcon = LoadIconW(wc.hInstance, 1 as _); // from build.rs
         wc.lpszClassName = class.as_ptr();
         RegisterClassW(&wc);
-        let dpi = GetDpiForSystem();
-        draw::DPI.set(dpi);
+        draw::SETTINGS.set(load_settings());
+        let px = |n: i32| n * GetDpiForSystem() as i32 / 96;
         let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, px(1160), px(720), ptr::null_mut(), ptr::null_mut(), wc.hInstance, ptr::null());
-        draw::refresh(hwnd, GetDpiForWindow(hwnd));
+        draw::refresh(hwnd);
         let list = dialog::child(hwnd, "LISTBOX", "Results", WS_TABSTOP | WS_VSCROLL | WS_BORDER | (LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32, [0; 4], 100);
         draw::style_field(list, false);
         WINDOW.store(hwnd as isize, Relaxed);
@@ -1358,6 +1306,7 @@ pub fn run() {
         APP.set(Some(App {
             hwnd, list, controls: vec![], specs: vec![], page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], status: status.into(), job: None, started: false,
         }));
+        keep_size(hwnd);
         refresh();
         SetTimer(hwnd, 1, 250, None);
         ShowWindow(hwnd, if tools::in_rescue() { SW_SHOWMAXIMIZED } else { SW_SHOW });
