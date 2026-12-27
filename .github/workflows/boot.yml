@@ -72,7 +72,11 @@ jobs:
           retention-days: 1
 
   install:
-    name: install Windows, then test in it
+    strategy:
+      fail-fast: false
+      matrix:
+        try: [1, 2] # some of GitHub's machines are too slow for this
+    name: install Windows, then test in it, ${{ matrix.try }}
     needs: programs
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -95,6 +99,6 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pictures-install
+          name: pictures-install-${{ matrix.try }}
           path: pictures/
           retention-days: 7

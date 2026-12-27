@@ -23,10 +23,11 @@ def click(v, *words):
 
 def drive(v, seconds, goal, rules):
     """Answers each known screen until the goal is there."""
-    end, last = time.time() + seconds, None
+    start = time.time(); end, last, noted = start + seconds, None, 0
     while time.time() < end:
         if v.p.poll() is not None: raise SystemExit(f"{v.name}: the machine stopped")
         t = v.text().lower()
+        if time.time() - noted > 180: noted = time.time(); print(f"{v.name}, {int(noted - start)} s:", " ".join(t.split())[:100], flush=True)
         if any(g in t for g in goal) and not any(r[0] in t for r in rules):
             v.shot("goal"); return
         for words, answer in rules:
@@ -60,7 +61,7 @@ def install():
     usb = make("usb", 10, "/mnt/windows.iso", "0=Windows installer", "3=Ana", "7=1")
     # No TPM, no Secure Boot: Windows 11 refuses such a PC unless the options on the drive work.
     v = VM([usb, disk("c", 34)], name="install", first=1, memory=6144)
-    drive(v, 3000, DESKTOP, SETUP + OOBE)
+    drive(v, 3600, DESKTOP, SETUP + OOBE)
     time.sleep(20); off(v)
     sh(f"sudo rm -f {usb}")
 

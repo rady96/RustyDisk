@@ -1,8 +1,8 @@
 """Starts a disk image in a virtual machine, looks at the screen and uses the mouse and keyboard. For tests."""
 import json, os, re, socket, subprocess, sys, time
 
-# Windows would start its own virtualization inside this one, which is very slow. The hv parts are speed settings for it.
-CPU = "host,vmx=off,svm=off,hv_relaxed=on,hv_vapic=on,hv_spinlocks=0x1fff,hv_time=on"
+# Windows would start its own virtualization inside this one, which is very slow.
+CPU = "host,vmx=off,svm=off"
 
 class VM:
     def __init__(self, disks, uefi=True, memory=4096, name="vm", extra=(), usb=True, snapshot=False, ps2=False, first=0):
@@ -11,7 +11,7 @@ class VM:
         self.name, self.n = name, 0
         sock = f"/tmp/{name}.qmp"
         if os.path.exists(sock): os.remove(sock)
-        a = ["qemu-system-x86_64", "-machine", f"q35,accel=kvm,i8042={'on' if ps2 else 'off'}", "-cpu", CPU, "-smp", "4", "-m", str(memory), "-vga", "std", "-display", "none",
+        a = ["qemu-system-x86_64", "-machine", f"q35,accel=kvm,i8042={'on' if ps2 else 'off'}", "-cpu", CPU, "-smp", "3", "-m", str(memory), "-vga", "std", "-display", "none",
              "-nic", "none", "-qmp", f"unix:{sock},server,nowait", "-device", "qemu-xhci,id=x", "-serial", f"file:/tmp/{name}.serial"]
         self.ps2 = ps2
         if not ps2: a += ["-device", "usb-tablet", "-device", "usb-kbd"]
