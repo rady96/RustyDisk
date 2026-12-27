@@ -68,6 +68,8 @@ xdotool key shift+Tab; xdotool key Return; sleep 6; shot flow-4-done
 sudo udevadm settle
 lsblk -no NAME,FSTYPE "$disk" | tee pictures/flow.txt
 [ "$(lsblk -no FSTYPE "${disk}p3")" = ext4 ]
+# A speed test draws a graph.
+click 90 80; shot health; click 300 120; sleep 1; xdotool key Return; shot testing; sleep 8; shot speed
 # Choose another theme and start again: it has to be remembered.
 sudo pkill -x rustydisk; sleep 1
 sudo env DISPLAY=:40 LIBGL_ALWAYS_SOFTWARE=1 "$app" > pictures/log-kept.txt 2>&1 & sleep 8
@@ -77,6 +79,7 @@ xdotool key --delay 150 Tab Tab Tab Tab Tab Tab Tab Return; shot kept-1
 sudo pkill -x rustydisk; sleep 1
 sudo env DISPLAY=:40 LIBGL_ALWAYS_SOFTWARE=1 "$app" >> pictures/log-kept.txt 2>&1 & sleep 8
 shot kept-2
+click 226 643; sleep 1; click 120 125; sleep 1; xdotool key Return; sleep 9; shot hacker-speed
 sudo cat "$HOME/.config/rustydisk/settings" | tee pictures/kept.txt
 grep -q "theme=Hacker" pictures/kept.txt
 sudo pgrep -x rustydisk

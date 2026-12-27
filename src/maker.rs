@@ -355,6 +355,15 @@ fn is_menu(path: &Path, size: u64) -> bool {
     size < 256 << 10 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cfg") || e.eq_ignore_ascii_case("conf"))
 }
 
+/// The fallback program of Linux ISOs adds entries to the PC's own startup list, and does not start on every PC.
+/// The starter beside it opens GRUB itself when this is missing.
+fn leave_out(files: &mut Vec<(PathBuf, u64)>) {
+    let name = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    if files.iter().any(|f| name(&f.0).starts_with("efi/boot/grub") && name(&f.0).ends_with(".efi")) {
+        files.retain(|f| !(name(&f.0).starts_with("efi/boot/fb") && name(&f.0).ends_with(".efi")));
+    }
+}
+
 /// Erases `d` and makes the USB drive. Everything that can be checked is checked before that.
 pub fn build(d: &Disk, m: &Make, progress: Progress) -> Res<String> {
     let old = front(&m.iso)?.0.unwrap_or_default();
@@ -372,7 +381,8 @@ pub fn build(d: &Disk, m: &Make, progress: Progress) -> Res<String> {
             let wim = wim.ok_or("There is no Windows in this ISO.")?;
             return portable(d, m, &wim, edition, &answers, code, progress);
         }
-        let files = walk(root)?;
+        let mut files = walk(root)?;
+        leave_out(&mut files);
         let split = |p: &Path, size: u64| size > BIGGEST && wim.as_ref().is_some_and(|w| *w == root.join(p));
         if let Some((p, _)) = files.iter().find(|(p, size)| *size > BIGGEST && !split(p, *size)) {
             return Err(format!("{} is larger than 4 GB, which this kind of USB drive cannot hold. Write the ISO as an exact copy instead.", p.display()));
@@ -581,6 +591,17 @@ pub const DOWNLOADS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fallback_program_stays_behind_only_if_grub_is_there() {
+        let left = |names: &[&str]| {
+            let mut v: Vec<_> = names.iter().map(|n| (PathBuf::from(n), 1)).collect();
+            leave_out(&mut v);
+            v.len()
+        };
+        assert_eq!(left(&["EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/fbx64.efi", "EFI/BOOT/grubx64.efi", "EFI/fedora/fbx64.efi"]), 3);
+        assert_eq!(left(&["EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/fbx64.efi", "EFI/BOOT/grub.cfg"]), 3);
+    }
 
     #[test]
     fn linux_menus_keep_changes_and_find_the_new_name() {

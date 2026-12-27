@@ -729,7 +729,9 @@ impl Pen for EguiPen {
         let line = (0..=steps).map(|n| at(share * n as f32 / steps as f32)).collect();
         self.painter.add(egui::Shape::line(line, Stroke::new(width, rgb(color))));
         if round {
-            [0.0, share].map(|s| self.painter.circle_filled(at(s), width / 2.0, rgb(color)));
+            for s in [0.0, share] {
+                self.painter.circle_filled(at(s), width / 2.0, rgb(color));
+            }
         }
     }
 
@@ -1053,7 +1055,7 @@ impl App {
                         ui.painter().rect_filled(area, 3.0, rgb(t.line));
                         ui.painter().rect_filled(Rect::from_min_size(area.min, vec2(share(r.bytes, most) as f32 * 0.9, 8.0)), 3.0, rgb(t.used));
                     };
-                    let (line, items): (_, &[Choice]) = ui.horizontal(|ui| { bar(ui); match r.data {
+                    let (line, items) = ui.horizontal(|ui| -> (_, &[Choice]) { bar(ui); match r.data {
                         Data::None => (ui.label(text), &[("Copy text", icon::COPY, Act::Copy)]),
                         Data::File(_) => (ui.checkbox(&mut r.on, text), &[("Show in folder", icon::FOLDER_OPEN, Act::ShowFile), ("Copy text", icon::COPY, Act::Copy), ("Move selected to Trash", icon::TRASH, Act::Trash)]),
                         Data::Deleted(..) => (ui.checkbox(&mut r.on, text), &[("Save selected files", icon::FLOPPY_DISK, Act::SaveFiles), ("Copy text", icon::COPY, Act::Copy)]),

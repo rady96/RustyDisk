@@ -33,10 +33,10 @@ def mounted(img, part, cmd):
     finally: sh(f"sudo losetup -d {dev}")
 
 def same(img, iso):
-    """Every file from the ISO has to be on the drive, unchanged."""
+    """Every file from the ISO has to be on the drive, unchanged. The start menus are changed on purpose."""
     dev = sh(f"sudo losetup -rfP --show {img}")
     try: sh(f"sudo mkdir -p /tmp/usb /tmp/iso && sudo mount -o ro {dev}p1 /tmp/usb && sudo mount -o ro,loop {iso} /tmp/iso; find /tmp/usb/[eE][fF][iI] -type f | xargs ls -l; "
-            "cd /tmp/iso && sudo find . -type f -print0 | sudo xargs -0 -P4 -n20 sh -c 'for f; do cmp \"$f\" \"/tmp/usb/$f\" || echo \"differs: $f\"; done' sh | tee /tmp/differs | head -20; cd /; sudo umount /tmp/iso /tmp/usb; ! grep -q . /tmp/differs")
+            "cd /tmp/iso && sudo find . -type f ! -name '*.cfg' ! -name '*.conf' ! -path './EFI/BOOT/fb*.efi' -print0 | sudo xargs -0 -P4 -n20 sh -c 'for f; do cmp \"$f\" \"/tmp/usb/$f\" || echo \"differs: $f\"; done' sh | tee /tmp/differs | head -20; cd /; sudo umount /tmp/iso /tmp/usb; ! grep -q . /tmp/differs")
     finally: sh(f"sudo losetup -d {dev}")
 
 def both(img, name, seconds, *words, menu=None):

@@ -64,7 +64,7 @@ jobs:
           cargo test --locked --no-run --target-dir 'C:\t' --test vhd --test machine
           cargo build --locked --target-dir 'C:\t' --example usb --bin rustydisk
           mkdir -p t/debug && cp /c/t/debug/rustydisk.exe t/debug/ && cp /c/t/debug/examples/usb.exe t/
-          for n in vhd machine; do cp "$(ls -t /c/t/debug/deps/$n-*.exe | head -1)" t/$n.exe; done
+          for n in vhd machine; do cp "$(find /c/t/debug -name "$n-*.exe" | head -1)" t/$n.exe; done; ls -lR t
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: programs

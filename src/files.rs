@@ -116,8 +116,10 @@ pub fn junk(keep_going: &mut dyn FnMut(usize) -> bool) -> Vec<(PathBuf, u64)> {
     #[cfg(unix)]
     let (days, places) = (10, [PathBuf::from("/tmp"), "/var/tmp".into()].map(|p| fs::canonicalize(&p).unwrap_or(p)));
     let old = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
-    places.iter().flat_map(|d| scan(d, keep_going).files)
-        .filter(|(p, _)| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t < old)).collect()
+    let mut v: Vec<_> = places.iter().flat_map(|d| scan(d, keep_going).files)
+        .filter(|(p, _)| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t < old)).collect();
+    v.sort_by_key(|f| std::cmp::Reverse(f.1));
+    v
 }
 
 /// Moves a folder to another drive and leaves a link, so programs still find it.
