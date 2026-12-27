@@ -15,9 +15,12 @@ Make bootable USBs from Windows and Linux ISOs, choose between five designs, and
 - Reading the disks no longer blocks the window.
 - Converting a drive, and resizing on a Mac, try again when the system is briefly using the drive.
 - Junk files are listed largest first.
+- The whole window fits on small screens.
 
 **Opening it**
 - **Windows:** Windows may say the publisher is unknown, because the program is not signed. Some antivirus programs, including Microsoft Defender, flagged version 0.1.0.
 - **Mac:** macOS blocks it the first time. Allow it under **System Settings > Privacy & Security > Open Anyway**.
 - **Linux:** unpack it and run `./rustydisk`. It needs `pkexec` and, on X11, `libxkbcommon-x11`.
 - To check that GitHub built your file from this source, run `gh attestation verify <file> --repo rady96/RustyDisk`.
+
+**Known:** the rescue USB works in virtual machines. On the one real PC tried, an earlier version did not respond to clicks. The likely cause is fixed, but not confirmed on a real PC yet.
