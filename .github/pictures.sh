@@ -78,6 +78,7 @@ xdotool key --delay 150 Tab Tab Tab Tab Tab Tab Return; sleep 1
 xdotool key --delay 150 Tab Tab Tab Tab Tab Tab Tab Return; shot kept-1
 sudo pkill -x rustydisk; sleep 1
 sudo env DISPLAY=:40 LIBGL_ALWAYS_SOFTWARE=1 "$app" >> pictures/log-kept.txt 2>&1 & sleep 8
+xdotool search --name RustyDisk windowmove 0 0 windowsize 1080 680 windowfocus
 shot kept-2
 click 226 643; sleep 2; click 120 125; sleep 3; xdotool key Return; sleep 9; xdotool mousemove 1079 679; shot hacker-speed
 sudo cat "$HOME/.config/rustydisk/settings" | tee pictures/kept.txt
