@@ -1,21 +1,23 @@
-RustyDisk now runs on Mac and Linux too. Download the file for your system below. There is nothing to install.
+Make bootable USBs from Windows and Linux ISOs, choose between five designs, and see how full and how healthy your drives are. Download the file for your system below.
 
 > [!WARNING]
-> **Early version.** Changing disks has only been tested on small virtual disks and disk images. Back up first, and do not use it on a disk you cannot afford to lose.
+> **Early version.** Changing disks has only been tested on virtual disks, disk images and virtual machines. Back up first, and do not use it on a disk you cannot afford to lose.
 
 **New**
-- **Mac and Linux versions:** see, create, delete, format, resize, check and erase partitions, set up disks, clone, back up and restore, write ISOs, test disks, recover files and clean up. They cannot move partitions yet, and nobody has tried them on a real desktop yet, so please [report](https://github.com/rady96/RustyDisk/issues) what does not work.
-- **Everything waits for Apply:** cloning, restoring, writing ISOs, checking, converting, BitLocker, startup repair and the rescue USB now go on the same list as partition changes. The list says which partition each step is about.
-- **Extend** a partition into the free space behind it, and **Format disk** to turn a whole disk into one partition.
-- **Right-click** disks, partitions, free space and results.
-- `--help` and `--version`.
-- The Windows program now shows its name, version and source in its properties.
-- A **Buy me a coffee** button, if you want to support the project.
+- **Bootable USB**, under **Boot**: Windows 10 and 11 installers for new and old PCs, with options to skip Windows 11's hardware checks and the Microsoft account. Linux as an exact copy, as copied files, or as a drive that remembers your files and settings. On Windows, also a Windows that runs from the USB drive.
+- **Check an ISO**, **Get an ISO** from the official pages, and **Test a USB drive** for bad spots and fake sizes.
+- **Settings** with five designs: RustyDisk, Apple, Windows, Simple and Hacker. Each has its own layout. Choose light or dark, and larger text.
+- **Usage circles, bars and graphs** for drives, health, temperature, junk, large files, and speed and surface tests.
+- **A progress bar** for everything that runs in the background.
+- **Mac installer:** open the `.dmg` and drag RustyDisk onto Applications.
+
+**Better**
+- Reading the disks no longer blocks the window.
+- Converting a drive, and resizing on a Mac, try again when the system is briefly using the drive.
+- Junk files are listed largest first.
 
 **Opening it**
 - **Windows:** Windows may say the publisher is unknown, because the program is not signed. Some antivirus programs, including Microsoft Defender, flagged version 0.1.0.
 - **Mac:** macOS blocks it the first time. Allow it under **System Settings > Privacy & Security > Open Anyway**.
 - **Linux:** unpack it and run `./rustydisk`. It needs `pkexec` and, on X11, `libxkbcommon-x11`.
 - To check that GitHub built your file from this source, run `gh attestation verify <file> --repo rady96/RustyDisk`.
-
-**Known:** on Windows, **Make rescue USB** does not give you a usable USB yet. RustyDisk opens from it, but did not respond to clicks on the one PC tried.
