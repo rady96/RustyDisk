@@ -1,6 +1,8 @@
 //! The looks the app can take. Each one places and draws everything in its own way. The windows of the app only say
 //! what is on the page, and lend a pen to draw it with.
 
+use crate::charts::{Charts, NO_SHARE};
+
 pub type Rect = [f32; 4];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -154,6 +156,8 @@ pub trait Pen {
     /// `line` is a colour, a width and whether it is dashed.
     fn shape(&mut self, r: Rect, corner: Corner, fill: Option<u32>, line: Option<(u32, f32, bool)>);
     fn stroke(&mut self, from: [f32; 2], to: [f32; 2], color: u32, width: f32);
+    /// Part of a circle, clockwise from the top. `share` is 1 for all of it.
+    fn arc(&mut self, center: [f32; 2], radius: f32, width: f32, share: f32, round: bool, color: u32);
     /// One line of text, centred from top to bottom and shortened if it does not fit.
     fn text(&mut self, r: Rect, text: &str, font: Font, color: u32, align: Align);
     fn icon(&mut self, r: Rect, icon: char, big: bool, color: u32);
@@ -182,17 +186,18 @@ pub enum Look {
     Tool,
     Preview,
     Option,
+    Gauge,
 }
 
-const LOOKS: [Look; 17] = [
+const LOOKS: [Look; 18] = [
     Look::Head, Look::Title, Look::Note, Look::Status, Look::Bar, Look::Columns, Look::Tab, Look::Coffee, Look::Button, Look::Primary, Look::Disk, Look::Part, Look::Slice, Look::Row,
-    Look::Tool, Look::Preview, Look::Option,
+    Look::Tool, Look::Preview, Look::Option, Look::Gauge,
 ];
 
 impl Look {
     /// Shown only, so it cannot be pressed.
     pub fn is_label(self) -> bool {
-        matches!(self, Look::Head | Look::Title | Look::Note | Look::Status | Look::Bar | Look::Columns)
+        matches!(self, Look::Head | Look::Title | Look::Note | Look::Status | Look::Bar | Look::Columns | Look::Gauge)
     }
 }
 
@@ -203,9 +208,9 @@ pub struct Face {
     pub icon: char,
     pub selected: bool,
     pub danger: bool,
-    /// Unallocated space instead of a partition.
+    /// Unallocated space instead of a partition, or progress that cannot be known.
     pub empty: bool,
-    /// How full it is, from 0 to 100.
+    /// How full it is, from 0 to 100. For unknown progress, how far the moving part is.
     pub full: u8,
     /// Tells neighbours apart, and picks the design of a preview.
     pub tint: u8,
@@ -241,6 +246,8 @@ pub struct Item<A> {
 pub enum Back {
     Panel(Rect, Corner, bool),
     Line([f32; 2], [f32; 2], Ink),
+    /// Values from 0 to 1. The last says whether to draw them as columns.
+    Graph(Rect, Vec<f32>, bool),
     /// Fine lines over the whole window, like an old monitor.
     Scan(f32, f32),
 }
@@ -290,8 +297,16 @@ pub struct Tools<A> {
     /// Name, what it does, icon and action.
     pub tools: Vec<(&'static str, &'static str, char, A)>,
     pub chosen: Vec<Button<A>>,
+    pub charts: Charts,
     /// There is a list of results to show.
     pub results: bool,
+}
+
+impl<A> Tools<A> {
+    /// There is more on the page than the tools, so they should not take all of it.
+    fn busy(&self) -> bool {
+        self.results || self.charts != Charts::default()
+    }
 }
 
 pub struct Options<A> {
@@ -318,6 +333,8 @@ pub struct Page<A> {
     pub status_icon: char,
     pub busy: bool,
     pub done: Option<u8>,
+    /// Runs from 0 to 99 over and over, for work that cannot say how far it is.
+    pub moving: u8,
     pub cancel: Option<Button<A>>,
 }
 
@@ -437,8 +454,9 @@ impl<A: Copy> Maker<'_, A> {
         }
         let room = right - left - if w > 0.0 { w + 12.0 } else { 0.0 };
         self.add(Look::Status, p.status_icon, p.status.as_str(), None, [left, y, room, 26.0]);
-        if let Some(done) = p.done {
-            self.add(Look::Bar, '\0', "", None, [left, y - 7.0, room, 5.0]).face.full = done;
+        if p.busy {
+            let i = self.add(Look::Bar, '\0', "", None, [left, y - 10.0, room, 8.0]);
+            (i.face.full, i.face.empty) = (p.done.unwrap_or(p.moving), p.done.is_none());
         }
     }
 
@@ -456,7 +474,39 @@ impl<A: Copy> Maker<'_, A> {
 
     /// What can be done with results, and where they go. Returns the list's place.
     fn results(&mut self, t: &Tools<A>, left: f32, right: f32, y: f32, bottom: f32) -> Option<Rect> {
-        let y = self.flow(&t.chosen, left, right, y, 34.0) + 2.0;
+        let mut y = self.flow(&t.chosen, left, right, y, 34.0) + 2.0;
+        // The list keeps enough lines to be useful.
+        let list = if t.results { 80.0 } else { 0.0 };
+        let graph = t.charts.graph.as_ref().map_or(0.0, |_| 132.0);
+        let tall = if bottom - y >= 92.0 + graph + list { 84.0 } else { 48.0 };
+        let across = ((right - left + 10.0) / 260.0).floor().max(1.0);
+        let each = ((right - left + 10.0) / across - 10.0).min(300.0);
+        for line in t.charts.gauges.chunks(across as usize) {
+            if y + tall > bottom - graph - list {
+                break;
+            }
+            for (n, g) in line.iter().enumerate() {
+                let i = self.add(Look::Gauge, '\0', format!("{}\n{}\n{}", g.title, g.value, g.note), None, [left + n as f32 * (each + 10.0), y, each, tall]);
+                (i.face.full, i.face.danger) = (g.full, g.bad);
+            }
+            y += tall + 8.0;
+            if t.results || graph > 0.0 {
+                break;
+            }
+        }
+        if let Some(g) = t.charts.graph.as_ref().filter(|_| bottom - y >= graph + list) {
+            let tall = if t.results { graph } else { (bottom - y).min(230.0) };
+            let plot = [left + 84.0, y + 28.0, right - left - 88.0, tall - 54.0];
+            let high = g.points.iter().fold(0f32, |a, b| a.max(*b)).max(1.0);
+            self.label(Look::Title, g.title.as_str(), [left, y, right - left, 22.0]);
+            self.label(Look::Note, format!("{high:.0} {}", g.unit), [left, plot[1] - 4.0, 80.0, 20.0]);
+            self.label(Look::Note, "0", [left, plot[1] + plot[3] - 14.0, 80.0, 18.0]);
+            let end = self.pen.width(g.ends[1], Font::Text).ceil() + 4.0;
+            self.label(Look::Note, g.ends[0], [plot[0], plot[1] + plot[3] + 4.0, 200.0, 20.0]);
+            self.label(Look::Note, g.ends[1], [right - end, plot[1] + plot[3] + 4.0, end, 20.0]);
+            self.back.push(Back::Graph(plot, g.points.iter().map(|p| p / high).collect(), self.design == Design::Hacker));
+            y += tall + 6.0;
+        }
         t.results.then_some([left, y, right - left, (bottom - y).max(48.0)])
     }
 
@@ -529,7 +579,7 @@ fn rusty<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rect>
     m.back.push(Back::Panel([-1.0, -1.0, SIDE + 1.0, h + 2.0], Corner::Round(0.0), true));
     tabs(m, p, |_, i, _| [12.0, 16.0 + i as f32 * 44.0, SIDE - 24.0, 40.0]);
     coffee(m, p, [12.0, h - 58.0, SIDE - 24.0, 46.0]);
-    let (left, right, bottom) = (SIDE + 24.0, w - 24.0, h - 56.0);
+    let (left, right, bottom) = (SIDE + 24.0, w - 24.0, h - 60.0);
     m.head(p, left, right, 15.0);
     m.status(p, left, right, h - 38.0);
     match &p.body {
@@ -561,11 +611,12 @@ fn rusty<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rect>
             m.label(Look::Note, t.note, [left, 54.0, right - left, 24.0]);
             let across = ((right - left + 10.0) / 270.0).floor().clamp(1.0, 3.0);
             let each = (right - left - 10.0 * (across - 1.0)) / across;
+            let tall = if t.busy() && h < 720.0 { 46.0 } else { 66.0 };
             for (i, (name, what, icon, act)) in t.tools.iter().enumerate() {
                 let (x, y) = (i % across as usize, i / across as usize);
-                m.add(Look::Tool, *icon, format!("{name}\n{what}"), Some(*act), [left + x as f32 * (each + 10.0), 90.0 + y as f32 * 76.0, each, 66.0]);
+                m.add(Look::Tool, *icon, format!("{name}\n{what}"), Some(*act), [left + x as f32 * (each + 10.0), 90.0 + y as f32 * (tall + 10.0), each, tall]);
             }
-            let y = 96.0 + t.tools.len().div_ceil(across as usize) as f32 * 76.0;
+            let y = 96.0 + t.tools.len().div_ceil(across as usize) as f32 * (tall + 10.0);
             m.results(t, left, right, y, bottom)
         }
         Body::Options(o) => {
@@ -645,7 +696,7 @@ fn apple<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rect>
         Body::Tools(t) => {
             m.label(Look::Note, t.note, [left, 54.0, right - left, 24.0]);
             // Results need the room, so then the list becomes two columns.
-            let across = if t.results || t.tools.len() as f32 * 54.0 > bottom - 90.0 { 2 } else { 1 };
+            let across = if t.busy() || t.tools.len() as f32 * 54.0 > bottom - 90.0 { 2 } else { 1 };
             let (each, lines) = ((right - left) / across as f32, t.tools.len().div_ceil(across));
             m.back.push(Back::Panel([left, 88.0, right - left, lines as f32 * 54.0], Corner::Round(14.0), true));
             for (i, (name, what, icon, act)) in t.tools.iter().enumerate() {
@@ -670,7 +721,7 @@ fn windows<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rec
     const RAIL: f32 = 80.0;
     tabs(m, p, |_, i, _| [6.0, 10.0 + i as f32 * 62.0, RAIL - 12.0, 58.0]);
     m.back.push(Back::Panel([RAIL, 8.0, w - RAIL + 12.0, h], Corner::Round(8.0), true));
-    let (left, right, bottom) = (RAIL + 20.0, w - 20.0, h - 46.0);
+    let (left, right, bottom) = (RAIL + 20.0, w - 20.0, h - 50.0);
     let c = if p.coffee.is_some() { 190.0 } else { 0.0 };
     coffee(m, p, [right - c, 18.0, c, 34.0]);
     m.head(p, left, right - if c > 0.0 { c + 8.0 } else { 0.0 }, 16.0);
@@ -715,11 +766,12 @@ fn windows<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rec
         }
         Body::Tools(t) => {
             m.label(Look::Note, t.note, [left, 56.0, right - left, 24.0]);
-            let across = ((right - left + 8.0) / 182.0).floor().max(1.0) as usize;
+            let (wide, tall) = if t.busy() && h < 800.0 { (246.0, 58.0) } else { (174.0, 130.0) };
+            let across = ((right - left + 8.0) / (wide + 8.0)).floor().max(1.0) as usize;
             for (i, (name, what, icon, act)) in t.tools.iter().enumerate() {
-                m.add(Look::Tool, *icon, format!("{name}\n{what}"), Some(*act), [left + (i % across) as f32 * 182.0, 90.0 + (i / across) as f32 * 138.0, 174.0, 130.0]);
+                m.add(Look::Tool, *icon, format!("{name}\n{what}"), Some(*act), [left + (i % across) as f32 * (wide + 8.0), 90.0 + (i / across) as f32 * (tall + 8.0), wide, tall]);
             }
-            m.results(t, left, right, 94.0 + t.tools.len().div_ceil(across) as f32 * 138.0, bottom)
+            m.results(t, left, right, 94.0 + t.tools.len().div_ceil(across) as f32 * (tall + 8.0), bottom)
         }
         Body::Options(o) => {
             m.options(o, left, right, 68.0);
@@ -731,7 +783,7 @@ fn windows<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rec
 /// One column of words and thin lines.
 fn simple<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rect> {
     let room = (w - 64.0).min(820.0);
-    let (left, right, bottom) = (((w - room) / 2.0).floor(), ((w + room) / 2.0).floor(), h - 48.0);
+    let (left, right, bottom) = (((w - room) / 2.0).floor(), ((w + room) / 2.0).floor(), h - 52.0);
     let mut x = left;
     tabs(m, p, |m, _, name| {
         let w = m.pen.width(name, Font::Strong).ceil() + 8.0;
@@ -781,7 +833,7 @@ fn simple<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rect
         }
         Body::Tools(t) => {
             m.label(Look::Note, t.note, [left, 104.0, right - left, 24.0]);
-            let across = if t.results || t.tools.len() as f32 * 52.0 > bottom - 140.0 { 2 } else { 1 };
+            let across = if t.busy() || t.tools.len() as f32 * 52.0 > bottom - 140.0 { 2 } else { 1 };
             let each = (right - left - 24.0 * (across - 1) as f32) / across as f32;
             for (i, (name, what, icon, act)) in t.tools.iter().enumerate() {
                 let (x, y) = (left + (i % across) as f32 * (each + 24.0), 138.0 + (i / across) as f32 * 52.0);
@@ -807,7 +859,7 @@ fn hacker<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rect
     tabs(m, p, |_, i, _| [24.0 + i as f32 * each, bar, each - 6.0, 42.0]);
     coffee(m, p, [w - 24.0 - c + 6.0, bar, c - 6.0, 42.0]);
     m.back.push(Back::Line([24.0, bar - 8.0], [w - 24.0, bar - 8.0], Ink::Line));
-    let (left, right, bottom) = (24.0, w - 24.0, bar - 46.0);
+    let (left, right, bottom) = (24.0, w - 24.0, bar - 50.0);
     m.head(p, left, right, 14.0);
     m.status(p, left, right, bar - 38.0);
     m.back.push(Back::Line([left, 58.0], [right, 58.0], Ink::Accent));
@@ -870,7 +922,7 @@ fn hacker<A: Copy>(m: &mut Maker<A>, p: &Page<A>, w: f32, h: f32) -> Option<Rect
             let across = ((right - left + 16.0) / 236.0).floor().max(1.0) as usize;
             let each = ((right - left + 16.0) / across as f32 - 16.0).floor();
             // Results need the room.
-            let tall = if t.results { 60.0 } else { 86.0 };
+            let tall = if t.results || t.busy() && h < 660.0 { 60.0 } else { 86.0 };
             for (i, (name, what, icon, act)) in t.tools.iter().enumerate() {
                 let (x, y) = (left + (i % across) as f32 * (each + 16.0), 98.0 + (i / across) as f32 * (tall + 14.0));
                 m.add(Look::Tool, *icon, format!("{name}\n{what}"), Some(*act), [x, y, each, tall]).face.tint = i as u8 + 1;
@@ -909,6 +961,22 @@ pub fn paint_back(pen: &mut dyn Pen, p: &Palette, back: &[Back], seen: Rect) {
                 }
             }
             Back::Line(a, b, i) => pen.stroke(*a, *b, ink(p, *i), 1.0),
+            Back::Graph(r, points, columns) => {
+                let [x, y, w, h] = *r;
+                for n in 0..3 {
+                    let at = y + h * n as f32 / 2.0;
+                    pen.stroke([x, at], [x + w, at], p.line, 1.0);
+                }
+                let each = w / if *columns { points.len() } else { points.len().saturating_sub(1) }.max(1) as f32;
+                for (n, v) in points.iter().enumerate() {
+                    let left = x + n as f32 * each;
+                    if *columns {
+                        pen.shape([left, y + h - (h * v).max(1.0), (each - 2.0).max(1.0), (h * v).max(1.0)], Corner::Round(0.0), Some(p.used), None);
+                    } else if let Some(next) = points.get(n + 1) {
+                        pen.stroke([left, y + h - h * v], [left + each, y + h - h * next], p.used, 2.0);
+                    }
+                }
+            }
             Back::Scan(w, h) if !p.plain => {
                 let mut y = (seen[1] / 4.0).floor() * 4.0;
                 while y < (seen[1] + seen[3]).min(*h) {
@@ -995,8 +1063,85 @@ pub fn paint(pen: &mut dyn Pen, design: Design, p: &Palette, f: Face, text: &str
                 pen.text([x + left, top + n as f32 * tall, w - left, tall], &l, Font::Text, ink, Align::Left);
             }
         }
+        // Work that cannot say how far it is: a piece that moves along.
+        Look::Bar if f.empty => {
+            let (from, to) = (f.full as f32 * 1.3 - 30.0, f.full as f32 * 1.3);
+            if design == Hacker {
+                let each = w / 10.0;
+                for n in 0..10 {
+                    let on = (from..to).contains(&(n as f32 * 10.0 + 5.0));
+                    pen.shape([x + n as f32 * each, y, each - 2.0, h], Corner::Round(0.0), Some(if on { p.accent } else { p.line }), None);
+                }
+            } else {
+                pen.shape(r, Corner::Round(h / 2.0), Some(p.line), None);
+                let (a, b) = (from.max(0.0) / 100.0 * w, to.min(100.0) / 100.0 * w);
+                if b - a > h {
+                    pen.shape([x + a, y, b - a, h], Corner::Round(h / 2.0), Some(p.accent_ink), None);
+                }
+            }
+        }
         Look::Bar if design == Hacker => blocks(pen, r, f.full, p.accent),
         Look::Bar => meter(pen, r, f.full, p.accent_ink),
+        Look::Gauge => {
+            let color = if f.danger { p.danger } else { p.used };
+            let part = (f.full != NO_SHARE).then_some(f.full);
+            let small = h < 60.0;
+            let value = if f.danger { p.danger } else { p.text };
+            match design {
+                Windows => pen.shape(r, card, Some(p.back), Some((p.line, 1.0, false))),
+                Simple => pen.stroke([x, y + h - 1.0], [x + w, y + h - 1.0], p.line, 1.0),
+                Hacker => pen.shape(r, card, Some(p.panel), Some((p.line, 1.0, false))),
+                Rusty | Apple => pen.shape(r, card, Some(p.panel), Some((p.line, 1.0, false))),
+            }
+            if matches!(design, Windows | Simple) || part.is_none() {
+                // Words with a bar below them.
+                let (edge, bar) = (if design == Simple { 0.0 } else { 12.0 }, part.is_some());
+                let wide = pen.width(line(1), Font::Title).ceil().min(w / 2.0) + 2.0;
+                if small {
+                    pen.text([x + edge, y + 4.0, w - 2.0 * edge - wide - 6.0, 20.0], &upper(line(0)), Font::Strong, p.text, Align::Left);
+                    pen.text([x + w - edge - wide, y + 4.0, wide, 20.0], line(1), Font::Title, value, Align::Right);
+                    if let Some(n) = part { meter(pen, [x + edge, y + 32.0, w - 2.0 * edge, 6.0], n, color) } else { pen.text([x + edge, y + 25.0, w - 2.0 * edge, 18.0], line(2), Font::Small, p.muted, Align::Left) }
+                    return;
+                }
+                pen.text([x + edge, y + 8.0, w - 2.0 * edge - wide - 6.0, 22.0], &upper(line(0)), Font::Strong, p.text, Align::Left);
+                pen.text([x + w - edge - wide, y + 8.0, wide, 22.0], line(1), Font::Title, value, Align::Right);
+                if let Some(n) = part {
+                    let thick = if design == Simple { 4.0 } else { 10.0 };
+                    meter(pen, [x + edge, y + 42.0 - thick / 2.0, w - 2.0 * edge, thick], n, color);
+                }
+                pen.text([x + edge, y + if bar { 54.0 } else { 36.0 }, w - 2.0 * edge, 20.0], line(2), Font::Small, p.muted, Align::Left);
+                return;
+            }
+            // A circle with the words beside it.
+            let (full, d) = (f.full as f32 / 100.0, if small { 34.0 } else { 62.0 });
+            let thick = match (design, small) { (Apple, false) => 10.0, (_, false) => 7.0, _ => 5.0 };
+            let c = [x + 12.0 + d / 2.0, y + h / 2.0];
+            let radius = (d - thick) / 2.0;
+            if design == Hacker {
+                for n in 0..24 {
+                    let (sin, cos) = (std::f32::consts::TAU * n as f32 / 24.0).sin_cos();
+                    let on = full * 24.0 > n as f32;
+                    pen.stroke([c[0] + sin * (radius - thick / 2.0), c[1] - cos * (radius - thick / 2.0)], [c[0] + sin * (radius + thick / 2.0), c[1] - cos * (radius + thick / 2.0)], if on { color } else { p.line }, 3.0);
+                }
+            } else {
+                pen.arc(c, radius, thick, 1.0, false, p.line);
+                pen.arc(c, radius, thick, full, design == Apple, color);
+            }
+            let left = x + d + 22.0;
+            let room = w - d - 28.0;
+            if small {
+                pen.text([left, y + 5.0, room, 20.0], &format!("{}  {}", line(1), upper(line(0))), Font::Strong, value, Align::Left);
+                pen.text([left, y + 25.0, room, 18.0], line(2), Font::Small, p.muted, Align::Left);
+            } else if pen.width(line(1), Font::Strong) <= d - 2.0 * thick - 2.0 {
+                pen.text([c[0] - d / 2.0, c[1] - 11.0, d, 22.0], line(1), Font::Strong, value, Align::Center);
+                pen.text([left, y + 21.0, room, 22.0], &upper(line(0)), Font::Strong, p.text, Align::Left);
+                pen.text([left, y + 43.0, room, 18.0], line(2), Font::Small, p.muted, Align::Left);
+            } else {
+                pen.text([left, y + 11.0, room, 20.0], &upper(line(0)), Font::Small, p.muted, Align::Left);
+                pen.text([left, y + 30.0, room, 24.0], line(1), Font::Title, value, Align::Left);
+                pen.text([left, y + 55.0, room, 18.0], line(2), Font::Small, p.muted, Align::Left);
+            }
+        }
         Look::Columns | Look::Row if design == Windows => {
             const COLUMNS: [f32; 6] = [0.28, 0.14, 0.14, 0.14, 0.14, 0.16];
             let head = f.look == Look::Columns;
@@ -1263,6 +1408,12 @@ pub fn paint(pen: &mut dyn Pen, design: Design, p: &Palette, f: Face, text: &str
                     pen.stroke([a - 4.0, b - 5.0], [a + 1.0, b], p.muted, 1.5);
                     pen.stroke([a + 1.0, b], [a - 4.0, b + 5.0], p.muted, 1.5);
                 }
+                Windows if h < 100.0 => {
+                    pen.shape(r, card, Some(if hot { p.raised } else { p.back }), Some((p.line, 1.0, false)));
+                    pen.icon([x + 12.0, y, 24.0, h], f.icon, true, icon);
+                    pen.text([x + 46.0, y + h / 2.0 - 20.0, w - 52.0, 20.0], line(0), Font::Strong, name, Align::Left);
+                    pen.text([x + 46.0, y + h / 2.0, w - 52.0, 18.0], line(1), Font::Small, p.muted, Align::Left);
+                }
                 Windows => {
                     pen.shape(r, card, Some(if hot { p.raised } else { p.back }), Some((p.line, 1.0, false)));
                     pen.icon([x + 14.0, y + 14.0, 24.0, 28.0], f.icon, true, icon);
@@ -1412,6 +1563,7 @@ fn preview(pen: &mut dyn Pen, design: Design, r: Rect, dark: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::charts::{Gauge, speed};
 
     struct NoPen;
     impl Pen for NoPen {
@@ -1419,6 +1571,9 @@ mod tests {
             assert!(r[2] > 0.0 && r[3] > 0.0, "{r:?}");
         }
         fn stroke(&mut self, _: [f32; 2], _: [f32; 2], _: u32, _: f32) {}
+        fn arc(&mut self, _: [f32; 2], radius: f32, _: f32, share: f32, _: bool, _: u32) {
+            assert!(radius > 0.0 && (0.0..=1.0).contains(&share));
+        }
         fn text(&mut self, r: Rect, t: &str, _: Font, _: u32, _: Align) {
             assert!(r[2] > 0.0 && r[3] > 0.0 || t.is_empty(), "{t} {r:?}");
         }
@@ -1434,7 +1589,7 @@ mod tests {
         let tabs = ["Disks", "Health", "Recover", "Clean up", "Boot", "Settings"];
         Page {
             tabs: tabs.iter().enumerate().map(|(i, t)| (*t, 'x', i as u32)).collect(), tab: 0, tabs_on: !busy, coffee: Some(("Buy me a coffee", 'x', 10, false)), refresh: ("Refresh", 'x', 11, false), body,
-            status: "Working".into(), status_icon: 'x', busy, done: busy.then_some(40), cancel: busy.then_some(("Cancel", 'x', 12, false)),
+            status: "Working".into(), status_icon: 'x', busy, done: None, moving: 40, cancel: busy.then_some(("Cancel", 'x', 12, false)),
         }
     }
 
@@ -1460,9 +1615,11 @@ mod tests {
             must.extend(if waiting > 0 { vec![16, 17] } else { vec![] });
             bodies.push((disks(count, parts, pick, waiting), must));
         }
-        for (n, results) in [(1, false), (8, false), (8, true), (4, true)] {
+        let gauge = |n: u32| Gauge { title: format!("Disk {n} temperature"), value: "35 °C".into(), note: "120 GB free of 931.5 GB".into(), full: [35, 0, 100, NO_SHARE][n as usize % 4], bad: n == 1 };
+        for (n, results, gauges, graph) in [(1, false, 0, false), (8, false, 0, false), (8, true, 0, false), (4, true, 0, false), (8, false, 6, false), (6, true, 3, false), (8, true, 1, true), (8, false, 2, true)] {
+            let charts = Charts { gauges: (0..gauges).map(gauge).collect(), graph: graph.then(|| speed("Reading speed", vec![100.0, 0.0, 500.0], ["Start of the disk", "End"])).flatten() };
             let tools = (0..n).map(|i| ("Find lost partitions", "Searches a disk's unallocated space", 'x', 40 + i)).collect();
-            bodies.push((Body::Tools(Tools { note: "What this is for.", tools, chosen: if results { vec![("Save selected files", 'x', 60, false)] } else { vec![] }, results }), (40..40 + n).collect()));
+            bodies.push((Body::Tools(Tools { note: "What this is for.", tools, chosen: if results { vec![("Save selected files", 'x', 60, false)] } else { vec![] }, charts, results }), (40..40 + n).collect()));
         }
         for design in Design::ALL {
             let now = Settings { design, ..Default::default() };
@@ -1497,6 +1654,14 @@ mod tests {
                         for m in must.iter().chain(&[0, 5, 10, 11]).chain(if busy { &[12][..] } else { &[] }) {
                             assert!(v.items.iter().any(|i| i.act == Some(*m)), "{what}: {m} is missing");
                         }
+                        if let Body::Tools(t) = &p.body {
+                            let shown = v.items.iter().filter(|i| i.face.look == Look::Gauge).count();
+                            let graph = v.back.iter().any(|b| matches!(b, Back::Graph(..)));
+                            // With a graph and a list as well, one of the two can be missing in a small window.
+                            let all = !(t.results || h < 600.0);
+                            assert!(t.charts.gauges.is_empty() || shown > 0 || !all && (graph || t.charts.graph.is_some() && h < 600.0), "{what}: no gauges");
+                            assert!(t.charts.graph.is_none() || graph || !all, "{what}: no graph");
+                        }
                         if let Some(r) = v.results {
                             assert!(r[1] + r[3] <= h && r[3] >= 60.0, "{what}: results at {r:?}");
                         }
@@ -1516,6 +1681,8 @@ mod tests {
         for design in Design::ALL {
             for dark in [false, true] {
                 let p = palette(design, dark);
+                // Shapes need less than words.
+                assert!(contrast(p.used, p.panel) >= 3.0 && contrast(p.accent_ink, p.panel) >= 3.0, "{design:?} dark {dark}");
                 for (ink, on) in [(p.text, p.back), (p.text, p.panel), (p.text, p.raised), (p.muted, p.back), (p.muted, p.panel), (p.muted, p.raised), (p.on_accent, p.accent), (p.danger, p.back), (p.danger, p.panel), (p.danger, p.raised), (p.accent_ink, p.panel)] {
                     assert!(contrast(ink, on) >= 4.5, "{design:?} dark {dark}: {ink:06X} on {on:06X} is {:.2}", contrast(ink, on));
                 }

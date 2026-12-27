@@ -395,25 +395,30 @@ fn write_plan(d: &Disk, span: Span, plan: crate::fat32::Plan) -> Res<()> {
     })().map_err(say("Could not format the partition"))
 }
 
-/// Reads everything and returns the blocks that failed. Never writes.
-pub fn surface_test(d: &Disk, progress: Progress) -> Res<Vec<Span>> {
+/// Reads everything and returns the blocks that failed, and the speed in MB/s across the disk. Never writes.
+pub fn surface_test(d: &Disk, progress: Progress) -> Res<(Vec<Span>, Vec<f32>)> {
     let raw = Raw::disk(d.index, false).map_err(say("Could not open the disk"))?;
     let mut page = buffer();
     let b = as_bytes(&mut page);
     let mut bad = Vec::new();
+    // Bytes and seconds for each part of the disk.
+    let mut parts = [(0u64, 0f32); 100];
     for (at, n) in chunks(d.size) {
         if !progress(at, d.size) {
             return Err(CANCELLED.into());
         }
+        let t = Instant::now();
         if raw.read(at, &mut b[..n]).is_err() {
             bad.push(Span { start: at, len: n as u64 });
         }
+        let part = &mut parts[(at as u128 * 100 / d.size as u128) as usize];
+        *part = (part.0 + n as u64, part.1 + t.elapsed().as_secs_f32());
     }
-    Ok(bad)
+    Ok((bad, parts.iter().filter(|p| p.0 > 0).map(|p| p.0 as f32 / MIB as f32 / p.1.max(1e-6)).collect()))
 }
 
-/// (sequential MB/s, random 4 KB reads per second). Only reads.
-pub fn speed_test(d: &Disk) -> Res<(f64, f64)> {
+/// (sequential MB/s, random 4 KB reads per second, the sequential speed over time). Only reads.
+pub fn speed_test(d: &Disk) -> Res<(f64, f64, Vec<f32>)> {
     let raw = Raw::disk(d.index, false).map_err(say("Could not open the disk"))?;
     let mut page = buffer();
     let b = as_bytes(&mut page);
@@ -423,9 +428,15 @@ pub fn speed_test(d: &Disk) -> Res<(f64, f64)> {
     }
     let fail = |e: io::Error| format!("The disk could not be read: {e}");
     let (t, mut n) = (Instant::now(), 0u64);
+    let (mut over_time, mut since) = (vec![], (0, 0.0));
     while t.elapsed().as_secs() < 3 {
         raw.read(n % blocks * MIB, b).map_err(fail)?;
         n += 1;
+        let now = t.elapsed().as_secs_f32();
+        if now - since.1 >= 0.05 {
+            over_time.push((n - since.0) as f32 / (now - since.1));
+            since = (n, now);
+        }
     }
     let sequential = n as f64 / t.elapsed().as_secs_f64();
     let (t, mut n, mut x) = (Instant::now(), 0u64, u64::from_le_bytes(random_id()[..8].try_into().unwrap()) | 1);
@@ -436,7 +447,7 @@ pub fn speed_test(d: &Disk) -> Res<(f64, f64)> {
         raw.read(x % (blocks * 256) * 4096, &mut b[..4096]).map_err(fail)?;
         n += 1;
     }
-    Ok((sequential, n as f64 / t.elapsed().as_secs_f64()))
+    Ok((sequential, n as f64 / t.elapsed().as_secs_f64(), over_time))
 }
 
 /// Order and size of the copies that move `len` bytes from `from` to `to`.

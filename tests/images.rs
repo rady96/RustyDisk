@@ -180,7 +180,7 @@ fn scenario(style: Style) {
     fs::remove_file(&iso).unwrap();
     img.run(Op::Wipe { at: None }).unwrap();
     assert!(fs::read(&img.dev).unwrap().iter().all(|b| *b == 0));
-    assert!(copy::surface_test(&img.now(), ok).unwrap().is_empty());
+    assert!(copy::surface_test(&img.now(), ok).unwrap().0.is_empty());
     assert!(copy::speed_test(&img.now()).unwrap().0 > 0.0);
 }
 

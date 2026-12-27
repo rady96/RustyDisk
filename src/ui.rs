@@ -4,6 +4,7 @@ use crate::{
     draw::{self, px},
 };
 use rustydisk::{
+    charts::{self, Charts, Gauge, NO_SHARE, drives, found, health, share},
     COFFEE, SOURCE,
     copy,
     design::{self, Back, Body, Button, DiskRow, Disks, Item, Options, Page, PartRow, Settings, Tools},
@@ -127,13 +128,14 @@ enum Data {
     Deleted(u32, Span, Deleted),
     Lost(u32, Span),
 }
-type Row = (String, Data);
+/// What it says, what it is, and how large, if that is worth a bar.
+type Row = (String, Data, u64);
 
 /// What a background job hands back.
 enum Out {
     Nothing,
     Text(String),
-    Rows(String, Vec<Row>),
+    Rows(String, Vec<Row>, Charts),
     /// The steps that did not run, and whether to shut down.
     Applied(Queue, Result<(), String>, bool),
 }
@@ -149,6 +151,7 @@ struct App {
     queue: Queue,
     pick: Option<Pick>,
     rows: Vec<Row>,
+    charts: Charts,
     status: String,
     job: Option<String>,
     /// The disks were read at least once.
@@ -183,7 +186,11 @@ fn start(name: &str, work: impl FnOnce() -> Result<Out, String> + Send + 'static
     progress(0, 0);
     CANCEL.store(false, Relaxed);
     CAN_CANCEL.store(false, Relaxed);
-    with(|a| a.job = Some(name.into()));
+    let hwnd = with(|a| {
+        a.job = Some(name.into());
+        a.hwnd
+    });
+    unsafe { SetTimer(hwnd, 1, 60, None) };
     render();
     thread::spawn(move || {
         // Reading a slow or broken disk can take long, so that never happens where clicks are handled.
@@ -208,6 +215,7 @@ fn finished((result, disks): Done) {
         }
         (a.hwnd, !std::mem::replace(&mut a.started, true))
     });
+    unsafe { KillTimer(hwnd, 1) };
     match result {
         Ok(Out::Nothing) => {
             show();
@@ -223,7 +231,8 @@ fn finished((result, disks): Done) {
             with(|a| {
                 a.status = if one_line { t.clone() } else { "Done.".into() };
                 if a.page > 0 {
-                    a.rows = t.lines().map(|l| (l.to_string(), Data::None)).collect();
+                    a.rows = t.lines().map(|l| (l.to_string(), Data::None, 0)).collect();
+                    a.charts = Charts::default();
                 }
             });
             show();
@@ -231,8 +240,8 @@ fn finished((result, disks): Done) {
                 message(hwnd, &t, false);
             }
         }
-        Ok(Out::Rows(status, rows)) => {
-            with(|a| (a.status, a.rows) = (status, rows));
+        Ok(Out::Rows(status, rows, charts)) => {
+            with(|a| (a.status, a.rows, a.charts) = (status, rows, charts));
             show();
         }
         Ok(Out::Applied(queue, result, off)) => {
@@ -264,6 +273,11 @@ fn finished((result, disks): Done) {
     }
 }
 
+/// What was found, followed by how full every drive is.
+fn with_drives(first: Gauge, disks: &[Disk]) -> Charts {
+    Charts { gauges: [vec![first], drives(disks, part_name)].concat(), graph: None }
+}
+
 const READING: &str = "Reading the disks";
 
 fn refresh() {
@@ -276,12 +290,14 @@ fn show() {
 }
 
 fn fill_list() {
-    let (list, rows) = with(|a| (a.list, a.rows.iter().map(|r| wide(&r.0)).collect::<Vec<_>>()));
+    let (list, rows) = with(|a| (a.list, a.rows.iter().map(|r| (wide(&r.0), r.2)).collect::<Vec<_>>()));
+    let most = rows.iter().map(|r| r.1).max().unwrap_or(0);
     unsafe {
         SendMessageW(list, WM_SETREDRAW, 0, 0);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
-        for r in &rows {
-            SendMessageW(list, LB_ADDSTRING, 0, r.as_ptr() as LPARAM);
+        for (n, (text, bytes)) in rows.iter().enumerate() {
+            SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+            SendMessageW(list, LB_SETITEMDATA, n, if most == 0 { NO_SHARE } else { share(*bytes, most) } as LPARAM);
         }
         SendMessageW(list, WM_SETREDRAW, 1, 0);
         InvalidateRect(list, ptr::null(), 1);
@@ -319,7 +335,7 @@ fn part_name(d: &Disk, at: u64) -> String {
 fn page(a: &App) -> Page<Act> {
     let busy = a.job.is_some();
     let (done, total) = (DONE.load(Relaxed), TOTAL.load(Relaxed));
-    let percent = (busy && total > 0).then(|| (done.min(total) * 100 / total) as u8);
+    let percent = (busy && total > 0).then(|| (done as u128 * 100 / total as u128).min(100) as u8);
     // The recovery system has no web browser.
     let rescue = tools::in_rescue();
     let body = match a.page {
@@ -336,6 +352,8 @@ fn page(a: &App) -> Page<Act> {
             let of = |f: fn(&Data) -> bool, b: Button<Act>| a.rows.iter().any(|r| f(&r.1)).then_some(b);
             Body::Tools(Tools {
                 note, tools: tools.iter().filter(|t| !missing(&t.2)).map(|t| (t.0, t.1, icon(t.2), t.2)).collect(), results: !a.rows.is_empty(),
+                // Until something was looked up, how full every drive is.
+                charts: if matches!(n, 1 | 3) && a.charts == Charts::default() && a.rows.is_empty() { Charts { gauges: drives(&a.disks, part_name), graph: None } } else { a.charts.clone() },
                 chosen: [
                     of(|d| matches!(d, Data::Lost(..)), button("Bring back selected partition", Act::BringBack)), of(|d| matches!(d, Data::Deleted(..)), button("Save selected files", Act::SaveFiles)),
                     of(|d| matches!(d, Data::File(_)), button("Recycle selected", Act::Recycle)),
@@ -346,9 +364,9 @@ fn page(a: &App) -> Page<Act> {
     Page {
         tabs: PAGES.iter().enumerate().map(|(i, name)| (*name, icon(Act::Page(i)), Act::Page(i))).collect(), tab: a.page, tabs_on: !busy || a.job.as_deref() == Some(READING),
         coffee: (!rescue).then(|| button("Buy me a coffee", Act::Coffee)), refresh: button("Refresh", Act::Refresh), body,
-        status: match (&a.job, percent) { (Some(name), Some(p)) => format!("{name}: {p}%"), (Some(name), None) => format!("{name}..."), _ => a.status.clone() },
+        status: match (&a.job, percent) { (Some(name), Some(p)) => format!("{name}: {p}%"), (Some(name), None) if done > 0 => format!("{name}: {done} checked so far"), (Some(name), None) => format!("{name}..."), _ => a.status.clone() },
         status_icon: if busy { '\u{E9F5}' } else if a.status.is_empty() { '\0' } else { '\u{E946}' },
-        busy, done: percent, cancel: (busy && CAN_CANCEL.load(Relaxed)).then(|| button("Cancel", Act::Cancel)),
+        busy, done: percent, moving: draw::moving(), cancel: (busy && CAN_CANCEL.load(Relaxed)).then(|| button("Cancel", Act::Cancel)),
     }
 }
 
@@ -637,6 +655,7 @@ fn to_disks() {
     with(|a| {
         a.page = 0;
         a.rows.clear();
+        a.charts = Charts::default();
     });
     fill_list();
     render();
@@ -664,6 +683,7 @@ fn act(what: Act) {
             with(|a| {
                 a.page = p;
                 a.rows.clear();
+                a.charts = Charts::default();
                 a.status.clear();
             });
             fill_list();
@@ -871,16 +891,16 @@ fn act(what: Act) {
             text_job(if what == Act::Attach { "Attaching" } else { "Detaching. Windows can take up to 3 minutes" }, move || if what == Act::Attach { vdisk::attach(&path).map(|i| format!("Disk {i} was attached.")) } else { vdisk::detach(&path).map(|_| "It was detached.".into()) });
         }
 
-        (Act::Health, _) => text_job("Reading drive health", tools::health),
+        (Act::Health, _) => start("Reading drive health", || tools::health().map(|t| Out::Rows("Done.".into(), t.lines().map(|l| (l.to_string(), Data::None, 0)).collect(), Charts { gauges: health(&t), graph: None }))),
         (Act::Speed, _) => {
             let Some(d) = pick_disk("Speed test", "Takes about 6 seconds and only reads.", |_| true) else { return };
-            text_job("Testing speed", move || copy::speed_test(&d).map(|(s, r)| format!("{}\nReading in order: {s:.0} MB/s\nReading small random blocks: {r:.0} per second", d.model)));
+            start("Testing speed", move || copy::speed_test(&d).map(|(s, r, over_time)| Out::Rows(format!("Speed of disk {}, {}.", d.index, d.model), vec![], charts::speeds(s, r, over_time))));
         }
         (Act::Surface, _) => {
             let Some(d) = pick_disk("Surface test", "Reads the whole disk to find bad spots. It never writes.", |_| true) else { return };
-            start("Testing the surface", move || copy::surface_test(&d, &mut progress).map(|bad| {
+            start("Testing the surface", move || copy::surface_test(&d, &mut progress).map(|(bad, speeds)| {
                 let status = if bad.is_empty() { "No bad spots found.".to_string() } else { format!("{} unreadable places. Back up this disk now.", bad.len()) };
-                Out::Rows(status, bad.iter().map(|b| (format!("Unreadable near {}", human(b.start)), Data::None)).collect())
+                Out::Rows(status, bad.iter().map(|b| (format!("Unreadable near {}", human(b.start)), Data::None, 0)).collect(), charts::surface(speeds, bad.len()))
             }));
         }
         (Act::Optimize, _) => queue_tool(Job::Optimize, pick_part("Optimize a drive", "Hard disks are defragmented and SSDs are trimmed.")),
@@ -896,7 +916,7 @@ fn act(what: Act) {
         (Act::Lost, _) => {
             let Some(d) = pick_disk("Find lost partitions", "Searches the unallocated space.", |d| d.style != Style::Raw) else { return };
             start("Searching", move || recover::lost_partitions(&d, &mut progress).map(|v| {
-                Out::Rows(format!("{} found.", v.len()), v.iter().map(|l| (format!("{} partition, {}, at {} MB on disk {}", l.fs, human(l.span.len), l.span.start / MIB, d.index), Data::Lost(d.index, l.span))).collect())
+                Out::Rows(format!("{} found.", v.len()), v.iter().map(|l| (format!("{} partition, {}, at {} MB on disk {}", l.fs, human(l.span.len), l.span.start / MIB, d.index), Data::Lost(d.index, l.span), l.span.len)).collect(), Charts::default())
             }));
         }
         (Act::BringBack, _) => {
@@ -913,7 +933,7 @@ fn act(what: Act) {
             let Some(a) = ask(hwnd, "Find deleted files", "Works on NTFS drives. SSDs often erase deleted files for good\nwithin minutes.", &[Field::Choice("Partition", names, 0)], "Search", false) else { return };
             let Some((_, i, span, d)) = parts.into_iter().find(|p| p.0 == a[0]) else { return };
             start("Searching", move || recover::deleted_files(&d, span, &mut progress).map(|v| {
-                Out::Rows(format!("{} deleted files found. Some may be damaged.", v.len()), v.into_iter().map(|f| (format!("{}  ({})", f.name, human(f.size)), Data::Deleted(i, span, f))).collect())
+                Out::Rows(format!("{} deleted files found. Some may be damaged.", v.len()), v.into_iter().map(|f| (format!("{}  ({})", f.name, human(f.size)), Data::Deleted(i, span, f.clone()), f.size)).collect(), Charts::default())
             }));
         }
         (Act::SaveFiles, _) => {
@@ -948,13 +968,14 @@ fn act(what: Act) {
                 let mut rows: Vec<Row> = Vec::new();
                 let line = |p: &PathBuf, n: u64| format!("{:>10}   {}", human(n), p.display());
                 match what {
-                    Act::Space => rows.extend(files::space_map(&s, &root).into_iter().map(|(p, n)| (line(&p, n), Data::None))),
-                    Act::Large => rows.extend(files::largest(&s, 200).into_iter().map(|(p, n)| (line(&p, n), Data::File(p)))),
+                    Act::Space => rows.extend(files::space_map(&s, &root).into_iter().map(|(p, n)| (line(&p, n), Data::None, n))),
+                    Act::Large => rows.extend(files::largest(&s, 200).into_iter().map(|(p, n)| (line(&p, n), Data::File(p), n))),
                     _ => {
                         for (n, g) in files::duplicates(&s, &mut going).into_iter().enumerate() {
                             // The first of each group stays out of reach, so one copy always survives.
                             for (k, p) in g.into_iter().enumerate() {
-                                rows.push(if k == 0 { (format!("Group {}, kept   {}", n + 1, p.display()), Data::None) } else { (format!("Group {}, copy   {}", n + 1, p.display()), Data::File(p)) });
+                                let size = std::fs::metadata(&p).map_or(0, |m| m.len());
+                                rows.push(if k == 0 { (format!("Group {}, kept   {}", n + 1, p.display()), Data::None, size) } else { (format!("Group {}, copy   {}", n + 1, p.display()), Data::File(p), size) });
                             }
                         }
                     }
@@ -963,13 +984,23 @@ fn act(what: Act) {
                     return Err("Cancelled.".into());
                 }
                 let skipped = if s.skipped > 0 { format!(" {} folders could not be opened.", s.skipped) } else { String::new() };
-                Ok(Out::Rows(format!("{} files checked.{skipped}", s.files.len()), rows))
+                let total = |f: fn(&Row) -> bool| rows.iter().filter(|r| f(r)).map(|r| r.2).sum();
+                let gauge = match what {
+                    Act::Space => found("This folder", total(|_| true), &disks),
+                    Act::Large => found("The largest files", total(|_| true), &disks),
+                    _ => found("Extra copies", total(|r| matches!(r.1, Data::File(_))), &disks),
+                };
+                Ok(Out::Rows(format!("{} files checked.{skipped}", s.files.len()), rows, with_drives(gauge, &disks)))
             });
         }
-        (Act::Junk, _) => start("Looking for junk", || {
-            let j = files::junk();
-            let total = human(j.iter().map(|f| f.1).sum());
-            Ok(Out::Rows(format!("{} temporary files older than a day, {total} in total.", j.len()), j.into_iter().map(|(p, n)| (format!("{:>10}   {}", human(n), p.display()), Data::File(p))).collect()))
+        (Act::Junk, _) => start("Looking for junk", move || {
+            let j = files::junk(&mut |n| progress(n as u64, 0));
+            if CANCEL.load(Relaxed) {
+                return Err("Cancelled.".into());
+            }
+            let total = j.iter().map(|f| f.1).sum();
+            let status = format!("{} temporary files older than a day, {} in total.", j.len(), human(total));
+            Ok(Out::Rows(status, j.into_iter().map(|(p, n)| (format!("{:>10}   {}", human(n), p.display()), Data::File(p), n)).collect(), with_drives(found("Junk", total, &disks), &disks)))
         }),
         (Act::Recycle, _) => {
             let chosen = selected_rows();
@@ -1018,7 +1049,7 @@ fn act(what: Act) {
         }
         (Act::OpenFile | Act::ShowFile, _) => {
             let first = selected_rows().first().copied();
-            let path = with(|a| match first.and_then(|n| a.rows.get(n)) { Some((_, Data::File(p))) => Some(p.clone()), _ => None });
+            let path = with(|a| match first.and_then(|n| a.rows.get(n)) { Some((_, Data::File(p), _)) => Some(p.clone()), _ => None });
             if let Some(p) = path {
                 explorer(hwnd, &p, what == Act::ShowFile);
             }
@@ -1178,7 +1209,7 @@ fn change_settings(hwnd: HWND, s: Settings) {
 /// Draws everything again in the current design.
 fn restyle(hwnd: HWND) {
     draw::refresh(hwnd);
-    draw::style_field(with(|a| a.list), false);
+    draw::style_list(with(|a| a.list));
     render();
     unsafe { RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN) };
 }
@@ -1201,11 +1232,19 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         match msg {
             WM_DRAWITEM => {
                 let d = &*(lp as *const DRAWITEMSTRUCT);
-                if d.CtlType == ODT_MENU { draw::draw_menu(d) } else { draw::draw_item(d, true) }
+                match d.CtlType {
+                    ODT_MENU => draw::draw_menu(d),
+                    ODT_LISTBOX => draw::draw_row(d),
+                    _ => draw::draw_item(d, true),
+                }
                 1
             }
             WM_MEASUREITEM => {
-                draw::measure_menu(h, &mut *(lp as *mut MEASUREITEMSTRUCT));
+                // The height of list rows is set along with the font.
+                let m = &mut *(lp as *mut MEASUREITEMSTRUCT);
+                if m.CtlType == ODT_MENU {
+                    draw::measure_menu(h, m);
+                }
                 1
             }
             WM_CONTEXTMENU if ready => {
@@ -1239,7 +1278,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 0
             }
             WM_TIMER if ready => {
-                // Only the status text changes while a job runs.
+                // Only the progress changes while a job runs.
                 if with(|a| a.job.is_some()) {
                     render();
                 }
@@ -1299,16 +1338,15 @@ pub fn run() {
         let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, px(1160), px(720), ptr::null_mut(), ptr::null_mut(), wc.hInstance, ptr::null());
         draw::refresh(hwnd);
-        let list = dialog::child(hwnd, "LISTBOX", "Results", WS_TABSTOP | WS_VSCROLL | WS_BORDER | (LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32, [0; 4], 100);
-        draw::style_field(list, false);
+        let list = dialog::child(hwnd, "LISTBOX", "Results", WS_TABSTOP | WS_VSCROLL | WS_BORDER | (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32, [0; 4], 100);
+        draw::style_list(list);
         WINDOW.store(hwnd as isize, Relaxed);
         let status = if IsUserAnAdmin() == 0 { "Not running as administrator, so disks can be viewed but not changed." } else { "" };
         APP.set(Some(App {
-            hwnd, list, controls: vec![], specs: vec![], page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], status: status.into(), job: None, started: false,
+            hwnd, list, controls: vec![], specs: vec![], page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], charts: Charts::default(), status: status.into(), job: None, started: false,
         }));
         keep_size(hwnd);
         refresh();
-        SetTimer(hwnd, 1, 250, None);
         ShowWindow(hwnd, if tools::in_rescue() { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let mut m = mem::zeroed();
         while GetMessageW(&mut m, ptr::null_mut(), 0, 0) > 0 {

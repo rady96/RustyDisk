@@ -1,6 +1,7 @@
 //! Draws the designs with Windows' own tools. A control keeps its look in its window data, so drawing never needs
 //! the app's state.
 use rustydisk::{
+    charts::NO_SHARE,
     design::{Align, Back, Corner, Design, Face, Font, Mode, Palette, Pen, Rect, Settings, State, paint, paint_back, palette},
     disk::wide,
 };
@@ -8,7 +9,7 @@ use std::{cell::{Cell, RefCell}, mem, ptr};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*, GdiPlus::*},
-    System::Registry::*,
+    System::{Registry::*, SystemInformation::GetTickCount64},
     UI::{Accessibility::*, Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -84,6 +85,12 @@ pub fn refresh(hwnd: HWND) {
 pub fn dark_frame(hwnd: HWND) {
     let dark = THEME.get().dark as i32;
     unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as _, &dark as *const _ as *const _, 4) };
+}
+
+/// Lists have rows as high as their font needs.
+pub fn style_list(hwnd: HWND) {
+    style_field(hwnd, false);
+    unsafe { SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, px(24) as LPARAM) };
 }
 
 pub fn style_field(hwnd: HWND, combo: bool) {
@@ -208,6 +215,26 @@ impl Pen for GdiPen {
         }
     }
 
+    fn arc(&mut self, c: [f32; 2], radius: f32, width: f32, share: f32, round: bool, color: u32) {
+        if share <= 0.0 {
+            return;
+        }
+        let k = scale();
+        unsafe {
+            let (mut g, mut pen) = (ptr::null_mut(), ptr::null_mut());
+            GdipCreateFromHDC(self.dc, &mut g);
+            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            GdipCreatePen1(0xFF00_0000 | color, width * k, UnitPixel, &mut pen);
+            if round {
+                GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
+            }
+            let (x, y, d) = ((c[0] - radius) * k - self.from[0] as f32, (c[1] - radius) * k - self.from[1] as f32, radius * 2.0 * k);
+            GdipDrawArc(g, pen, x, y, d, d, -90.0, share.min(1.0) * 360.0);
+            GdipDeletePen(pen);
+            GdipDeleteGraphics(g);
+        }
+    }
+
     fn text(&mut self, r: Rect, text: &str, font: Font, color: u32, align: Align) {
         self.write(r, &wide(text), font as usize, color, DT_END_ELLIPSIS | match align { Align::Left => DT_LEFT, Align::Center => DT_CENTER, Align::Right => DT_RIGHT });
     }
@@ -290,6 +317,43 @@ pub fn draw_item(d: &DRAWITEMSTRUCT, main: bool) {
         pen.from = [0, -(state.pressed as i32)];
         paint(pen, SETTINGS.get().design, &t, face, &text_of(d.hwndItem), state, [0.0, 0.0, size[0], size[1]]);
     });
+}
+
+/// A line in the list of results, with a bar when it has a size.
+pub fn draw_row(d: &DRAWITEMSTRUCT) {
+    let (t, r, on) = (THEME.get(), d.rcItem, d.itemState & ODS_SELECTED != 0);
+    if d.itemID == u32::MAX {
+        return fill(d.hDC, &r, t.panel);
+    }
+    let text = unsafe {
+        let mut b = vec![0u16; SendMessageW(d.hwndItem, LB_GETTEXTLEN, d.itemID as usize, 0).max(0) as usize + 1];
+        let n = SendMessageW(d.hwndItem, LB_GETTEXT, d.itemID as usize, b.as_mut_ptr() as LPARAM).max(0) as usize;
+        String::from_utf16_lossy(&b[..n])
+    };
+    let (w, h) = ((r.right - r.left) as f32 / scale(), (r.bottom - r.top) as f32 / scale());
+    fill(d.hDC, &r, if on { t.accent } else { t.panel });
+    let mut pen = GdiPen { dc: d.hDC, from: [-r.left, -r.top] };
+    let mut left = 8.0;
+    if d.itemData != NO_SHARE as usize {
+        let sharp = matches!(SETTINGS.get().design, Design::Simple | Design::Hacker);
+        let corner = Corner::Round(if sharp { 0.0 } else { 4.0 });
+        pen.shape([8.0, h / 2.0 - 4.0, 90.0, 8.0], corner, Some(t.line), None);
+        if d.itemData > 0 {
+            pen.shape([8.0, h / 2.0 - 4.0, (d.itemData as f32 * 0.9).max(3.0), 8.0], corner, Some(if on { t.on_accent } else { t.used }), None);
+        }
+        left = 108.0;
+    }
+    pen.text([left, 0.0, w - left - 4.0, h], &text, Font::Text, if on { t.on_accent } else { t.text }, Align::Left);
+    if d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0 {
+        pen.shape([1.0, 1.0, w - 2.0, h - 2.0], Corner::Round(0.0), None, Some((if on { t.on_accent } else { t.text }, 1.0, false)));
+    }
+}
+
+/// Where the moving part of a progress bar is now. It stands still when the person turned animations off.
+pub fn moving() -> u8 {
+    let mut on = 1;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) };
+    if on == 0 { 50 } else { (unsafe { GetTickCount64() } / 18 % 100) as u8 }
 }
 
 pub fn text_of(hwnd: HWND) -> String {

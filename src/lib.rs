@@ -5,6 +5,7 @@ pub const COFFEE: &str = "https://buymeacoffee.com/hiveledger";
 pub const SOURCE: &str = "https://github.com/rady96/RustyDisk";
 
 pub mod copy;
+pub mod charts;
 pub mod design;
 mod ext4;
 pub mod fat32;

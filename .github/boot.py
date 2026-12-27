@@ -32,6 +32,13 @@ def mounted(img, part, cmd):
     try: return sh(f"sudo mkdir -p /tmp/look && sudo mount -o ro,noload {dev}p{part} /tmp/look 2>/dev/null || sudo mount -o ro {dev}p{part} /tmp/look; cd /tmp/look && ({cmd}); cd / && sudo umount /tmp/look")
     finally: sh(f"sudo losetup -d {dev}")
 
+def same(img, iso):
+    """Every file from the ISO has to be on the drive, unchanged."""
+    dev = sh(f"sudo losetup -rfP --show {img}")
+    try: sh(f"sudo mkdir -p /tmp/usb /tmp/iso && sudo mount -o ro {dev}p1 /tmp/usb && sudo mount -o ro,loop {iso} /tmp/iso; find /tmp/usb/[eE][fF][iI] -type f | xargs ls -l; "
+            "cd /tmp/iso && sudo find . -type f -print0 | sudo xargs -0 -P4 -n20 sh -c 'for f; do cmp \"$f\" \"/tmp/usb/$f\" || echo \"differs: $f\"; done' sh | tee /tmp/differs | head -20; cd /; sudo umount /tmp/iso /tmp/usb; ! grep -q . /tmp/differs")
+    finally: sh(f"sudo losetup -d {dev}")
+
 def both(img, name, seconds, *words, menu=None):
     """Old PCs and new PCs both have to start it."""
     for uefi in (False, True):
@@ -75,10 +82,12 @@ def ubuntu():
     both(make("exact", 8, iso), "ubuntu-exact", 400, "Choose your language", "Welcome to Ubuntu", menu="Try or Install")
 
 def files():
-    v = VM([make("arch", 4, "/mnt/arch.iso", "0=Copied files")], name="arch-files")
-    v.see(240, "root@archiso"); v.stop()
-    v = VM([make("fedora", 5, "/mnt/fedora.iso", "0=Copied files")], name="fedora-files")
-    v.see(300, "Install Fedora", "Welcome to Fedora", "Not Now"); v.stop()
+    for name, gb, seen in (("arch", 4, ["root@archiso"]), ("fedora", 5, ["Install Fedora", "Welcome to Fedora", "Not Now"])):
+        img = make(name, gb, f"/mnt/{name}.iso", "0=Copied files")
+        same(img, f"/mnt/{name}.iso")
+        for n in range(3 if name == "fedora" else 1):
+            v = VM([img], name=f"{name}-files-{n}", snapshot=True)
+            v.see(300, *seen); v.stop()
 
 def windows():
     iso = "/mnt/windows.iso"

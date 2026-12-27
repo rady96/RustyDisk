@@ -196,7 +196,7 @@ fn formats(style: Style, size: u64) {
     assert!(q.apply(&mut |_, _, _| true).unwrap_err().contains("in use"));
     drop(file);
     a.apply(&[Op::Delete { at: 90 * MIB }]);
-    assert!(copy::surface_test(&a.disk(), &mut |_, _| true).unwrap().is_empty());
+    assert!(copy::surface_test(&a.disk(), &mut |_, _| true).unwrap().0.is_empty());
     let lost = recover::lost_partitions(&a.disk(), &mut |_, _| true).unwrap();
     let hit = lost.iter().find(|l| l.span.start == 90 * MIB).expect("lost partition not found");
     a.apply(&[Op::Create { span: hit.span, fs: "".into(), label: "".into(), letter: None }]);

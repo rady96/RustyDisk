@@ -191,6 +191,13 @@ pub fn check(index: u32, number: u32, _: &str, fix: bool) -> Res<String> {
 pub fn resize(d: &Disk, p: &Partition, fs: &str, len: u64) -> Res<()> {
     let (dev, size) = (part_path(d.index, p.number), format!("{len}B"));
     let args: &[&str] = if fs == "APFS" { &["apfs", "resizeContainer", &dev, &size] } else { &["resizeVolume", &dev, &size] };
+    // Spotlight looking at the drive makes this fail with -69787, but not for long.
+    for _ in 0..3 {
+        match tool("Could not change the size", "diskutil", args) {
+            Err(e) if e.contains("-69787") => std::thread::sleep(std::time::Duration::from_secs(3)),
+            r => return r.map(|_| ()),
+        }
+    }
     tool("Could not change the size", "diskutil", args).map(|_| ())
 }
 

@@ -110,13 +110,13 @@ pub fn duplicates(s: &Scan, keep_going: &mut dyn FnMut(usize) -> bool) -> Vec<Ve
 }
 
 /// Temporary files nobody touched lately, so running programs keep theirs.
-pub fn junk() -> Vec<(PathBuf, u64)> {
+pub fn junk(keep_going: &mut dyn FnMut(usize) -> bool) -> Vec<(PathBuf, u64)> {
     #[cfg(windows)]
     let (days, places) = (1, [std::env::temp_dir(), PathBuf::from(std::env::var_os("SystemRoot").unwrap_or(r"C:\Windows".into())).join("Temp")]);
     #[cfg(unix)]
     let (days, places) = (10, [PathBuf::from("/tmp"), "/var/tmp".into()].map(|p| fs::canonicalize(&p).unwrap_or(p)));
     let old = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
-    places.iter().flat_map(|d| scan(d, &mut |_| true).files)
+    places.iter().flat_map(|d| scan(d, keep_going).files)
         .filter(|(p, _)| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t < old)).collect()
 }
 

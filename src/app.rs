@@ -3,6 +3,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, RichText, Sense, St
 use egui_phosphor::regular as icon;
 use rustydisk::{
     COFFEE, SOURCE,
+    charts::{self, Charts, Gauge, drives, found, share},
     copy,
     design::{self, Align, Body, Button, Corner, Design, DiskRow, Disks, Font, Look, Mode, Options, Palette, PartRow, Pen, Settings, State, Tools},
     disk::{self, Disk, FORMATS, OS, Style, can_make, name, snapshot},
@@ -69,17 +70,24 @@ struct Row {
     text: String,
     data: Data,
     on: bool,
+    /// How large it is, if that is worth a bar.
+    bytes: u64,
 }
 
-fn row(text: String, data: Data) -> Row {
-    Row { text, data, on: false }
+fn row(text: String, data: Data, bytes: u64) -> Row {
+    Row { text, data, on: false, bytes }
+}
+
+/// What was found, followed by how full every drive is.
+fn with_drives(first: Gauge, disks: &[Disk]) -> Charts {
+    Charts { gauges: [vec![first], drives(disks, part_name)].concat(), graph: None }
 }
 
 /// What a background job hands back.
 enum Out {
     Nothing,
     Text(String),
-    Rows(String, Vec<Row>),
+    Rows(String, Vec<Row>, Charts),
     /// The steps that did not run.
     Applied(Queue, Res<()>),
 }
@@ -144,6 +152,7 @@ struct App {
     queue: Queue,
     pick: Option<Pick>,
     rows: Vec<Row>,
+    charts: Charts,
     status: String,
     job: Option<Job>,
     ask: Option<Ask>,
@@ -275,9 +284,10 @@ impl App {
             Ok(Out::Text(t)) if self.page == 0 || !t.contains('\n') => self.status = t,
             Ok(Out::Text(t)) => {
                 self.status = "Done.".into();
-                self.rows = t.lines().map(|l| row(l.into(), Data::None)).collect();
+                self.rows = t.lines().map(|l| row(l.into(), Data::None, 0)).collect();
+                self.charts = Charts::default();
             }
-            Ok(Out::Rows(status, rows)) => (self.status, self.rows) = (status, rows),
+            Ok(Out::Rows(status, rows, charts)) => (self.status, self.rows, self.charts) = (status, rows, charts),
             Ok(Out::Applied(queue, result)) => {
                 self.queue = queue;
                 self.pick = None;
@@ -480,18 +490,18 @@ impl App {
             }
 
             (Act::Speed, _) => self.pick_disk("Speed test", "Takes about 6 seconds and only reads.", |_| true, |a, d| {
-                a.text_job("Testing speed", move |_| copy::speed_test(&d).map(|(s, r)| format!("{}\nReading in order: {s:.0} MB/s\nReading small random blocks: {r:.0} per second", d.model)));
+                a.start("Testing speed", false, move |_| copy::speed_test(&d).map(|(s, r, over_time)| Out::Rows(format!("Speed of {}, {}.", name(d.index), d.model), vec![], charts::speeds(s, r, over_time))));
             }),
             (Act::Surface, _) => self.pick_disk("Surface test", "Reads the whole disk to find bad spots. It never writes.", |_| true, |a, d| {
-                a.start("Testing the surface", false, move |m| copy::surface_test(&d, &mut |d, t| m.tick(d, t)).map(|bad| {
+                a.start("Testing the surface", false, move |m| copy::surface_test(&d, &mut |d, t| m.tick(d, t)).map(|(bad, speeds)| {
                     let status = if bad.is_empty() { "No bad spots found.".to_string() } else { format!("{} unreadable places. Back up this disk now.", bad.len()) };
-                    Out::Rows(status, bad.iter().map(|b| row(format!("Unreadable near {}", human(b.start)), Data::None)).collect())
+                    Out::Rows(status, bad.iter().map(|b| row(format!("Unreadable near {}", human(b.start)), Data::None, 0)).collect(), charts::surface(speeds, bad.len()))
                 }));
             }),
 
             (Act::Lost, _) => self.pick_disk("Find lost partitions", "Searches the unallocated space for NTFS, exFAT and FAT32.", |d| d.style != Style::Raw && !d.system, |a, d| {
                 a.start("Searching", false, move |m| recover::lost_partitions(&d, &mut |d, t| m.tick(d, t)).map(|v| {
-                    Out::Rows(format!("{} found.", v.len()), v.iter().map(|l| row(format!("{} partition, {}, at {} MB on {}", l.fs, human(l.span.len), l.span.start / MIB, name(d.index)), Data::Lost(d.index, l.span))).collect())
+                    Out::Rows(format!("{} found.", v.len()), v.iter().map(|l| row(format!("{} partition, {}, at {} MB on {}", l.fs, human(l.span.len), l.span.start / MIB, name(d.index)), Data::Lost(d.index, l.span), l.span.len)).collect(), Charts::default())
                 }));
             }),
             (Act::BringBack, _) => {
@@ -509,7 +519,7 @@ impl App {
                 self.ask("Find deleted files", "Works on NTFS drives, which Windows uses. SSDs often erase deleted files for good within minutes.", vec![Field::Choice("Partition", names, 0)], "Search", move |a, v| {
                     let Some((_, span, d)) = parts.into_iter().find(|p| p.0 == v[0]) else { return };
                     a.start("Searching", false, move |m| recover::deleted_files(&d, span, &mut |d, t| m.tick(d, t)).map(|v| {
-                        Out::Rows(format!("{} deleted files found. Some may be damaged.", v.len()), v.into_iter().map(|f| row(format!("{}  ({})", f.name, human(f.size)), Data::Deleted(d.index, span, f))).collect())
+                        Out::Rows(format!("{} deleted files found. Some may be damaged.", v.len()), v.into_iter().map(|f| row(format!("{}  ({})", f.name, human(f.size)), Data::Deleted(d.index, span, f.clone()), f.size)).collect(), Charts::default())
                     }));
                 });
             }
@@ -550,23 +560,29 @@ impl App {
                         let s = files::scan(&root, going);
                         let line = |p: &Path, n: u64| format!("{:>10}   {}", human(n), p.display());
                         let rows: Vec<Row> = match what {
-                            Act::Space => files::space_map(&s, &root).into_iter().map(|(p, n)| row(line(&p, n), Data::None)).collect(),
-                            Act::Large => files::largest(&s, 200).into_iter().map(|(p, n)| row(line(&p, n), Data::File(p))).collect(),
+                            Act::Space => files::space_map(&s, &root).into_iter().map(|(p, n)| row(line(&p, n), Data::None, n)).collect(),
+                            Act::Large => files::largest(&s, 200).into_iter().map(|(p, n)| row(line(&p, n), Data::File(p), n)).collect(),
                             // The first of each group stays off the list, so one copy is always kept.
                             _ => files::duplicates(&s, going).into_iter().flat_map(|g| {
                                 let first = g[0].display().to_string();
-                                g.into_iter().skip(1).map(move |p| row(format!("{}   is the same as   {first}", p.display()), Data::File(p))).collect::<Vec<_>>()
+                                let size = std::fs::metadata(&g[0]).map_or(0, |m| m.len());
+                                g.into_iter().skip(1).map(move |p| row(format!("{}   is the same as   {first}", p.display()), Data::File(p), size)).collect::<Vec<_>>()
                             }).collect(),
                         };
                         let skipped = if s.skipped > 0 { format!(" {} folders could not be opened.", s.skipped) } else { String::new() };
-                        Ok(Out::Rows(format!("{} files looked at.{skipped}", s.files.len()), rows))
+                        let title = match what { Act::Space => "This folder", Act::Large => "The largest files", _ => "Extra copies" };
+                        let gauge = found(title, rows.iter().map(|r| r.bytes).sum(), &disks);
+                        Ok(Out::Rows(format!("{} files looked at.{skipped}", s.files.len()), rows, with_drives(gauge, &disks)))
                     });
                 });
             }
-            (Act::Junk, _) => self.start("Looking for junk", true, |_| {
-                let v = files::junk();
+            (Act::Junk, _) => self.start("Looking for junk", true, move |m| {
+                let v = files::junk(&mut |n| m.tick(n as u64, 0));
+                if m.cancel.load(Relaxed) {
+                    return Err("Cancelled.".into());
+                }
                 let total = v.iter().map(|f| f.1).sum();
-                Ok(Out::Rows(format!("{} temporary files, {}.", v.len(), human(total)), v.into_iter().map(|(p, n)| row(format!("{:>10}   {}", human(n), p.display()), Data::File(p))).collect()))
+                Ok(Out::Rows(format!("{} temporary files, {}.", v.len(), human(total)), v.into_iter().map(|(p, n)| row(format!("{:>10}   {}", human(n), p.display()), Data::File(p), n)).collect(), with_drives(found("Junk", total, &disks), &disks)))
             }),
             (Act::Trash, _) => {
                 let list: Vec<PathBuf> = self.rows.iter().filter(|r| r.on).filter_map(|r| if let Data::File(p) = &r.data { Some(p.clone()) } else { None }).collect();
@@ -644,6 +660,7 @@ impl App {
     fn go(&mut self, page: usize) {
         self.page = page;
         self.rows.clear();
+        self.charts = Charts::default();
         self.status.clear();
     }
 }
@@ -701,6 +718,19 @@ impl Pen for EguiPen {
 
     fn stroke(&mut self, a: [f32; 2], b: [f32; 2], color: u32, width: f32) {
         self.painter.line_segment([pos2(a[0], a[1]), pos2(b[0], b[1])], Stroke::new(width, rgb(color)));
+    }
+
+    fn arc(&mut self, c: [f32; 2], radius: f32, width: f32, share: f32, round: bool, color: u32) {
+        let at = |share: f32| pos2(c[0], c[1]) + radius * vec2((share * std::f32::consts::TAU).sin(), -(share * std::f32::consts::TAU).cos());
+        let steps = (share * 72.0).ceil() as usize;
+        if steps == 0 {
+            return;
+        }
+        let line = (0..=steps).map(|n| at(share * n as f32 / steps as f32)).collect();
+        self.painter.add(egui::Shape::line(line, Stroke::new(width, rgb(color))));
+        if round {
+            [0.0, share].map(|s| self.painter.circle_filled(at(s), width / 2.0, rgb(color)));
+        }
     }
 
     fn text(&mut self, r: design::Rect, text: &str, font: Font, color: u32, align: Align) {
@@ -883,7 +913,7 @@ impl App {
     fn view(&self, disks: &[Disk]) -> design::Page<Act> {
         let busy = self.job.is_some();
         let (done, total, can_cancel) = self.job.as_ref().map_or((0, 0, false), |j| (j.meter.done.load(Relaxed), j.meter.total.load(Relaxed), j.meter.can_cancel.load(Relaxed)));
-        let percent = (total > 0).then(|| (done.min(total) * 100 / total) as u8);
+        let percent = (total > 0).then(|| (done as u128 * 100 / total as u128).min(100) as u8);
         let body = match self.page {
             0 => Body::Disks(self.disks_body(disks)),
             5 => Body::Options(Options {
@@ -904,15 +934,18 @@ impl App {
                 if chosen.first().is_some_and(|c| c.2 != Act::BringBack) {
                     chosen.push((if self.rows.iter().all(|r| r.on) { "Select none" } else { "Select all" }, icon::CHECK, Act::SelectAll));
                 }
-                Body::Tools(Tools { note, tools: all.iter().map(|t| (t.0, t.1, glyph(t.2), t.3)).collect(), chosen: chosen.iter().map(choice).collect(), results: !self.rows.is_empty() })
+                Body::Tools(Tools { note, tools: all.iter().map(|t| (t.0, t.1, glyph(t.2), t.3)).collect(), chosen: chosen.iter().map(choice).collect(), results: !self.rows.is_empty(),
+                    // Until something was looked up, how full every drive is.
+                    charts: if matches!(n, 1 | 3) && self.charts == Charts::default() && self.rows.is_empty() { Charts { gauges: drives(&self.disks, part_name), graph: None } } else { self.charts.clone() },
+                })
             }
         };
         design::Page {
             tabs: PAGES.iter().enumerate().map(|(i, p)| (p.0, glyph(p.1), Act::Page(i))).collect(), tab: self.page, tabs_on: !busy,
             coffee: Some(choice(&("Buy me a coffee", icon::COFFEE, Act::Coffee))), refresh: choice(&("Refresh", icon::ARROWS_CLOCKWISE, Act::Refresh)), body,
-            status: match (&self.job, percent) { (Some(j), Some(p)) => format!("{}: {p}%", j.name), (Some(j), None) => format!("{}…", j.name), _ => self.status.clone() },
+            status: match (&self.job, percent) { (Some(j), Some(p)) => format!("{}: {p}%", j.name), (Some(j), None) if done > 0 => format!("{}: {done} checked so far", j.name), (Some(j), None) => format!("{}…", j.name), _ => self.status.clone() },
             status_icon: if busy { glyph(icon::GEAR) } else if self.status.is_empty() { '\0' } else { glyph(icon::INFO) },
-            busy, done: percent, cancel: can_cancel.then(|| choice(&("Cancel", icon::X, Act::Cancel))),
+            busy, done: percent, moving: (self.ctx.input(|i| i.time) / 1.8 * 100.0 % 100.0) as u8, cancel: can_cancel.then(|| choice(&("Cancel", icon::X, Act::Cancel))),
         }
     }
 
@@ -1009,17 +1042,23 @@ impl App {
     fn results(&mut self, ui: &mut Ui) {
         let t = theme(ui);
         let mut chosen = None;
+        let most = self.rows.iter().map(|r| r.bytes).max().unwrap_or(0);
         egui::Frame::new().fill(rgb(t.panel)).stroke(Stroke::new(1.0, rgb(t.line))).corner_radius(if matches!(self.settings.design, Design::Simple | Design::Hacker) { 0 } else { 8 }).inner_margin(8).show(ui, |ui| {
             egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, 22.0, self.rows.len(), |ui, range| {
                 for n in range {
                     let r = &mut self.rows[n];
                     let text = RichText::new(&r.text).color(rgb(t.text));
-                    let (line, items): (_, &[Choice]) = match r.data {
+                    let bar = |ui: &mut Ui| if most > 0 {
+                        let area = ui.allocate_exact_size(vec2(90.0, 8.0), Sense::hover()).0;
+                        ui.painter().rect_filled(area, 3.0, rgb(t.line));
+                        ui.painter().rect_filled(Rect::from_min_size(area.min, vec2(share(r.bytes, most) as f32 * 0.9, 8.0)), 3.0, rgb(t.used));
+                    };
+                    let (line, items): (_, &[Choice]) = ui.horizontal(|ui| { bar(ui); match r.data {
                         Data::None => (ui.label(text), &[("Copy text", icon::COPY, Act::Copy)]),
                         Data::File(_) => (ui.checkbox(&mut r.on, text), &[("Show in folder", icon::FOLDER_OPEN, Act::ShowFile), ("Copy text", icon::COPY, Act::Copy), ("Move selected to Trash", icon::TRASH, Act::Trash)]),
                         Data::Deleted(..) => (ui.checkbox(&mut r.on, text), &[("Save selected files", icon::FLOPPY_DISK, Act::SaveFiles), ("Copy text", icon::COPY, Act::Copy)]),
                         Data::Lost(..) => (ui.checkbox(&mut r.on, text), &[("Bring back selected partition", icon::ARROW_COUNTER_CLOCKWISE, Act::BringBack)]),
-                    };
+                    } }).inner;
                     // Right clicking outside the selection moves it, as in a file manager.
                     if line.secondary_clicked() && !self.rows[n].on {
                         self.rows.iter_mut().enumerate().for_each(|(k, r)| r.on = k == n);
@@ -1173,7 +1212,7 @@ impl eframe::App for App {
             if let Ok((result, disks)) = j.done.try_recv() {
                 self.finished(result, disks);
             } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
             }
         }
         self.style(ui.ctx());
@@ -1201,7 +1240,7 @@ pub fn run() {
             fonts.families.entry(egui::FontFamily::Monospace).or_default().push(icons);
         }
         cc.egui_ctx.set_fonts(fonts);
-        let mut app = App { ctx: cc.egui_ctx.clone(), settings: Settings::forced().unwrap_or(load_settings()), page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], status: String::new(), job: None, ask: None };
+        let mut app = App { ctx: cc.egui_ctx.clone(), settings: Settings::forced().unwrap_or(load_settings()), page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], charts: Charts::default(), status: String::new(), job: None, ask: None };
         match elevated {
             Err(e) => app.message("RustyDisk needs administrator rights", e),
             Ok(_) => app.refresh(),
