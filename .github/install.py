@@ -1,0 +1,169 @@
+"""Installs Windows in a virtual machine from a drive that RustyDisk made, tests RustyDisk inside it, and starts what it
+made there. Only for GitHub's own machines. The folder t holds the Windows programs."""
+import os, sys, time, traceback
+sys.path.insert(0, os.path.dirname(__file__))
+from vm import VM
+from boot import gone, make, mounted, sh
+
+DESKTOP = ("recycle bin", "search")
+HELD = "C:\\t\\"
+failed = []
+
+def stage(work, *args):
+    """A failure is written down, and the stages that do not need this one still run."""
+    print(f"\n##### {work.__name__}", flush=True)
+    t = time.time()
+    try: work(*args); ok = True
+    except (Exception, SystemExit): traceback.print_exc(); failed.append(work.__name__); ok = False
+    print(f"##### {work.__name__}: {'ok' if ok else 'FAILED'} after {time.time() - t:.0f} s; free {sh('df -h --output=avail / | tail -1')}", flush=True)
+    return ok
+
+def click(v, *words):
+    return any(v.click_text(w) for w in words)
+
+def drive(v, seconds, goal, rules):
+    """Answers each known screen until the goal is there."""
+    end, last = time.time() + seconds, None
+    while time.time() < end:
+        if v.p.poll() is not None: raise SystemExit(f"{v.name}: the machine stopped")
+        t = v.text().lower()
+        if any(g in t for g in goal) and not any(r[0] in t for r in rules):
+            v.shot("goal"); return
+        for words, answer in rules:
+            if words in t:
+                if last != words: v.shot(words.replace(" ", "-")[:30]); print(f"{v.name}: {words}", flush=True)
+                last = words
+                answer(v); break
+        time.sleep(3)
+    v.shot("gave-up")
+    raise SystemExit(f"{v.name}: gave up. The screen says:\n{v.text()}")
+
+def next_(v):
+    if not click(v, "Next"): v.key("alt", "n")
+
+SETUP = [
+    ("select language settings", next_), ("select keyboard settings", next_),
+    ("select setup option", lambda v: (click(v, "agree everything"), time.sleep(1), next_(v))),
+    ("product key", lambda v: click(v, "don't have a product key", "I don't have", "have a product key")),
+    ("select image", next_), ("applicable notices", lambda v: click(v, "Accept") or v.key("alt", "a")),
+    ("select location to install", next_), ("ready to install", lambda v: click(v, "Install") or v.key("alt", "i")),
+]
+OOBE = [
+    ("right country or region", lambda v: click(v, "Yes") or v.key("ret")), ("right keyboard layout", lambda v: click(v, "Yes") or v.key("ret")),
+    ("second keyboard layout", lambda v: click(v, "Skip")), ("connect you to a network", lambda v: click(v, "I don't have internet", "don't have internet")),
+    ("name your", lambda v: click(v, "Skip for now", "Skip")), ("continue with limited setup", lambda v: click(v, "Continue with limited setup")),
+    ("choose privacy settings", lambda v: click(v, "Accept", "Next")),
+]
+disk = lambda name, gb: sh(f"rm -f /mnt/{name}.img; truncate -s {gb}G /mnt/{name}.img; echo /mnt/{name}.img")
+
+def install():
+    usb = make("usb", 10, "/mnt/windows.iso", "0=Windows installer", "3=Ana", "7=1")
+    # No TPM, no Secure Boot: Windows 11 refuses such a PC unless the options on the drive work.
+    v = VM([usb, disk("c", 34)], name="install", first=1, memory=6144)
+    drive(v, 3000, DESKTOP, SETUP + OOBE)
+    time.sleep(20); off(v)
+    sh(f"sudo rm -f {usb}")
+
+def run(v, words, admin=True):
+    """Types into the Run box."""
+    v.key("meta_l", "r"); time.sleep(3)
+    v.type(words)
+    if admin:
+        v.key("ctrl", "shift", "ret")
+        v.see(60, "allow this app", "make changes"); v.key("alt", "y")
+    else: v.key("ret")
+    time.sleep(4)
+
+def off(v):
+    run(v, "shutdown /s /t 0", admin=False)
+    assert gone(v, 180), "it did not turn off"
+
+def tools():
+    """A disk with the ISO and the test programs."""
+    img = disk("tools", 10)
+    sh(f"echo 'label: gpt\n,,EBD0A0A2-B9E5-4433-87C0-68B6B72699C7' | sfdisk -q {img}")
+    dev = sh(f"sudo losetup -fP --show {img}")
+    sh(f"sudo mkfs.ntfs -Q -L TOOLS {dev}p1 && mkdir -p /tmp/tools && sudo mount {dev}p1 /tmp/tools && sudo cp -r t /tmp/tools/t")
+    test = lambda n, exe, args: f"{exe} {args} > {n}.log 2>&1\ncall :done {n} %errorlevel%\n"
+    open("/tmp/go.cmd", "w", newline="\r\n").write("@echo off\npowercfg /change monitor-timeout-ac 0\npowercfg /change standby-timeout-ac 0\nxcopy /e /q /y %~d0\\t C:\\t\\\ncd /d C:\\t\n"
+        + test("machine", "machine.exe", "--ignored --skip to_gpt --test-threads=1 --nocapture")
+        + test("vhd", "vhd.exe", "--ignored --skip stress --test-threads=1 --nocapture")
+        + test("installer", "usb.exe", '"disk 2" %~d0\\windows.iso "0=Windows installer" "1=New PCs"')
+        + test("portable", "usb.exe", '"disk 3" %~d0\\windows.iso "0=Runs from" "1=Old and new" "3=Ana" "7=1"')
+        + "echo RESULT all 0 > COM1\ngoto :eof\n:done\ntype %1.log > COM1\necho RESULT %1 %2 > COM1\n")
+    sh(f"sudo cp /tmp/go.cmd /tmp/tools/ && sudo cp /mnt/windows.iso /tmp/tools/ && sudo umount /tmp/tools && sudo losetup -d {dev} && rm /mnt/windows.iso")
+
+def inside():
+    v = VM(["/mnt/c.img", disk("rescue", 4), disk("installer", 10), disk("portable", 34), "/mnt/tools.img"], name="inside", usb=False, memory=6144)
+    v.see(400, *DESKTOP); time.sleep(20)
+    run(v, "cmd"); v.type("D:\\go.cmd\n")
+    log, seen, end = f"/tmp/{v.name}.serial", 0, time.time() + 3600
+    results = {}
+    while time.time() < end and "all" not in results:
+        time.sleep(5)
+        text = open(log, errors="replace").read()
+        if len(text) > seen: print(text[seen:], end="", flush=True); seen = len(text)
+        results = dict(l.split()[1:3] for l in text.splitlines() if l.startswith("RESULT ") and len(l.split()) == 3)
+    v.shot("tests"); print(results)
+    stage(window, v)
+    off(v)
+    assert len(results) == 5 and all(r == "0" for r in results.values()), f"results: {results}"
+
+def window(v):
+    """The app itself, as a person would use it."""
+    v.type(HELD + "debug\\rustydisk.exe\n")
+    v.see(60, "Buy me a coffee")
+    for words in ("Health", "Drive health"): assert click(v, words), words; time.sleep(6); v.shot(words)
+    v.see(60, "Healthy", "temperature")
+    assert click(v, "Boot"); time.sleep(2); assert click(v, "Make rescue USB")
+    v.see(20, "own recovery system"); assert click(v, "Continue") or v.key("ret") is None
+    apply(v)
+
+def apply(v):
+    v.see(20, "Waiting for Apply"); assert click(v, "Apply", "V Apply")
+    for _ in range(3):
+        time.sleep(2); t = v.text().lower()
+        if "erase this disk" in t: v.shot("erase"); click(v, "Confirm") or v.key("ret")
+        elif "apply these changes" in t: v.shot("apply"); v.key("ret"); break
+    time.sleep(3); v.shot("working")
+    v.see(900, "All changes were made")
+
+def installer():
+    v = VM(["/mnt/installer.img"], name="made-installer", snapshot=True)
+    v.see(300, "Select language"); v.stop()
+
+def rescue():
+    """Windows that cannot start any more is repaired from the rescue USB."""
+    dev = sh("sudo losetup -fP --show /mnt/c.img")
+    sh(f"mkdir -p /tmp/esp; sudo mount {dev}p1 /tmp/esp && sudo rm -rf /tmp/esp/EFI/Microsoft /tmp/esp/EFI/Boot; ls -R /tmp/esp; sudo umount /tmp/esp; sudo losetup -d {dev}")
+    v = VM(["/mnt/c.img"], name="broken", usb=False, snapshot=True)
+    v.see(120, "Shell>", "No bootable", "not found", "PXE"); v.stop()
+    v = VM(["/mnt/rescue.img", "/mnt/c.img"], name="rescue")
+    v.see(300, "Pick a disk or partition"); time.sleep(3)
+    assert click(v, "Boot"); time.sleep(2); assert click(v, "Repair startup files")
+    v.see(20, "Pick the drive Windows is on"); v.key("c"); time.sleep(1); v.shot("drive"); v.key("ret")
+    apply(v); v.stop()
+    v = VM(["/mnt/c.img"], name="repaired", usb=False)
+    v.see(400, *DESKTOP); v.stop()
+
+def portable():
+    v = VM(["/mnt/portable.img"], name="portable-uefi")
+    drive(v, 1200, DESKTOP, OOBE); time.sleep(20); off(v)
+
+def to_gpt():
+    disks = ["/mnt/portable.img", "/mnt/tools.img"]
+    v = VM(disks, name="portable-bios", uefi=False, usb=False)
+    drive(v, 600, DESKTOP, OOBE); time.sleep(15)
+    run(v, "cmd"); v.type("for %d in (D E F G) do if exist %d:\\t\\machine.exe %d:\\t\\machine.exe --ignored to_gpt --nocapture > COM1 2>&1\n")
+    end = time.time() + 300
+    while time.time() < end and "test result" not in (text := open(f"/tmp/{v.name}.serial", errors="replace").read()): time.sleep(3)
+    print(text); v.shot("converted"); off(v)
+    assert "1 passed" in text
+    v = VM(disks[:1], name="portable-gpt", usb=False)
+    drive(v, 600, DESKTOP, OOBE); v.stop()
+
+if stage(install) and stage(tools):
+    stage(inside)
+    stage(installer); stage(rescue)
+    if stage(portable): stage(to_gpt)
+sys.exit(f"failed: {failed}" if failed else 0)

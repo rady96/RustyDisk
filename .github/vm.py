@@ -2,7 +2,8 @@
 import json, os, re, socket, subprocess, sys, time
 
 class VM:
-    def __init__(self, disks, uefi=True, memory=4096, name="vm", extra=(), usb=True, snapshot=False, ps2=False):
+    def __init__(self, disks, uefi=True, memory=4096, name="vm", extra=(), usb=True, snapshot=False, ps2=False, first=0):
+        """`first` is the disk to start from. The others follow."""
         self.name, self.n = name, 0
         sock = f"/tmp/{name}.qmp"
         if os.path.exists(sock): os.remove(sock)
@@ -15,8 +16,9 @@ class VM:
             subprocess.run(["cp", "/usr/share/OVMF/OVMF_VARS_4M.fd", v], check=True)
             a += ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd", "-drive", f"if=pflash,format=raw,file={v}"]
         for i, d in enumerate(disks):
+            order = 1 if i == first else i + 2
             a += ["-drive", f"if=none,id=d{i},format={'qcow2' if d.endswith('qcow2') else 'raw'},file={d},cache=unsafe,snapshot={'on' if snapshot else 'off'}"]
-            a += ["-device", f"usb-storage,drive=d{i},removable=on,bootindex={i + 1}" if usb and i == 0 else f"ide-hd,drive=d{i},bus=ide.{i},bootindex={i + 1}"]
+            a += ["-device", f"usb-storage,drive=d{i},removable=on,bootindex={order}" if usb and i == 0 else f"ide-hd,drive=d{i},bus=ide.{i},bootindex={order}"]
         self.p = subprocess.Popen(a + list(extra))
         for _ in range(100):
             try:
@@ -92,14 +94,14 @@ class VM:
         rows = [r for r in rows if len(r) == 12 and r[11].strip()]
         want = words.lower().split()
         for i in range(len(rows)):
-            if [r[11].lower().strip(".,:") for r in rows[i:i + len(want)]] == want:
+            if [r[11].lower().strip(".,:") for r in rows[i:i + len(want)]] == [w.strip(".,:") for w in want]:
                 r = rows[i]
                 self.click((int(r[6]) + int(r[8]) // 2) // 2, (int(r[7]) + int(r[9]) // 2) // 2)
                 return True
         return False
 
     def type(self, text):
-        special = {" ": "spc", "\\": "backslash", ".": "dot", ":": ("shift", "semicolon"), "-": "minus", "/": "slash", "\n": "ret", "_": ("shift", "minus"), "=": "equal", "&": ("shift", "7"), "\"": ("shift", "apostrophe"), ",": "comma", ";": "semicolon", ">": ("shift", "dot"), "|": ("shift", "backslash")}
+        special = {" ": "spc", "\\": "backslash", ".": "dot", ":": ("shift", "semicolon"), "-": "minus", "/": "slash", "\n": "ret", "_": ("shift", "minus"), "=": "equal", "&": ("shift", "7"), "\"": ("shift", "apostrophe"), ",": "comma", ";": "semicolon", ">": ("shift", "dot"), "|": ("shift", "backslash"), "%": ("shift", "5"), "(": ("shift", "9"), ")": ("shift", "0")}
         for c in text:
             k = special.get(c, ("shift", c.lower()) if c.isupper() else c)
             self.key(*((k,) if isinstance(k, str) else k))

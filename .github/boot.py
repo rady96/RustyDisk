@@ -103,4 +103,4 @@ def prove():
     dev = sh(f"sudo losetup -fP --show {img}")
     assert "All 300.0 MB work" in sh(f"sudo target/release/examples/usb {dev[5:]} prove"), "a good drive was not recognised"
 
-globals()[sys.argv[1]]()
+if __name__ == "__main__": globals()[sys.argv[1]]()
