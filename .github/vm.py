@@ -5,6 +5,8 @@ import json, os, re, socket, subprocess, sys, time
 CPU = "host,vmx=off,svm=off"
 
 class VM:
+    last = None
+
     def __init__(self, disks, uefi=True, memory=4096, name="vm", extra=(), usb=True, snapshot=False, ps2=False, first=0):
         """`first` is the disk to start from. The others follow. `usb` is the disk on USB, if any: True for the first."""
         usb = 0 if usb is True else -1 if usb is False else usb
@@ -23,7 +25,9 @@ class VM:
             order = 1 if i == first else i + 2
             a += ["-drive", f"if=none,id=d{i},format={'qcow2' if d.endswith('qcow2') else 'raw'},file={d},cache=unsafe,snapshot={'on' if snapshot else 'off'}"]
             a += ["-device", f"usb-storage,drive=d{i},removable=on,bootindex={order}" if i == usb else f"ide-hd,drive=d{i},bus=ide.{i},bootindex={order}"]
-        self.p = subprocess.Popen(a + list(extra))
+        # One that a failed stage left running still holds its disks.
+        if VM.last and VM.last.poll() is None: VM.last.kill(); VM.last.wait()
+        self.p = VM.last = subprocess.Popen(a + list(extra))
         for _ in range(100):
             try:
                 self.s = socket.socket(socket.AF_UNIX); self.s.connect(sock); break
@@ -74,8 +78,14 @@ class VM:
 
     def text(self):
         """What is written on the screen."""
-        p = self.pixels()
-        p = p.resize((p.width * 2, p.height * 2)); p.save(f"/tmp/{self.name}-read.png")
+        return self.read(self.pixels())
+
+    def read(self, p):
+        # The taskbar is also read by itself: a busy wallpaper hides the words on it.
+        return "\n".join(self.ocr(part) for part in (p, p.crop((0, p.height - 48, p.width, p.height))))
+
+    def ocr(self, p):
+        p.resize((p.width * 2, p.height * 2)).save(f"/tmp/{self.name}-read.png")
         return subprocess.run(["tesseract", f"/tmp/{self.name}-read.png", "-", "--psm", "11"], capture_output=True, text=True).stdout
 
     def see(self, seconds, *words):
