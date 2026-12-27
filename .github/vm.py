@@ -1,6 +1,9 @@
 """Starts a disk image in a virtual machine, looks at the screen and uses the mouse and keyboard. For tests."""
 import json, os, re, socket, subprocess, sys, time
 
+# Windows would start its own virtualization inside this one, which is very slow. The hv parts are speed settings for it.
+CPU = "host,vmx=off,svm=off,hv_relaxed=on,hv_vapic=on,hv_spinlocks=0x1fff,hv_time=on"
+
 class VM:
     def __init__(self, disks, uefi=True, memory=4096, name="vm", extra=(), usb=True, snapshot=False, ps2=False, first=0):
         """`first` is the disk to start from. The others follow. `usb` is the disk on USB, if any: True for the first."""
@@ -8,7 +11,7 @@ class VM:
         self.name, self.n = name, 0
         sock = f"/tmp/{name}.qmp"
         if os.path.exists(sock): os.remove(sock)
-        a = ["qemu-system-x86_64", "-machine", f"q35,accel=kvm,i8042={'on' if ps2 else 'off'}", "-cpu", "host", "-smp", "3", "-m", str(memory), "-vga", "std", "-display", "none",
+        a = ["qemu-system-x86_64", "-machine", f"q35,accel=kvm,i8042={'on' if ps2 else 'off'}", "-cpu", CPU, "-smp", "4", "-m", str(memory), "-vga", "std", "-display", "none",
              "-nic", "none", "-qmp", f"unix:{sock},server,nowait", "-device", "qemu-xhci,id=x", "-serial", f"file:/tmp/{name}.serial"]
         self.ps2 = ps2
         if not ps2: a += ["-device", "usb-tablet", "-device", "usb-kbd"]
@@ -88,22 +91,29 @@ class VM:
         return found[0]
 
     def where(self, words):
-        """Every place where these words are written."""
-        p = self.pixels(); p.resize((p.width * 2, p.height * 2)).save(f"/tmp/{self.name}-read.png")
+        """Every place where these words are written. Small words are sometimes only read at another size."""
+        for size in (2, 3, 4):
+            found = self.at(words, size)
+            if found: return found
+        return []
+
+    def at(self, words, size):
+        p = self.pixels(); p.resize((p.width * size, p.height * size)).save(f"/tmp/{self.name}-read.png")
         rows = subprocess.run(["tesseract", f"/tmp/{self.name}-read.png", "-", "--psm", "11", "tsv"], capture_output=True, text=True).stdout.splitlines()[1:]
         rows = [r.split("\t") for r in rows]
         rows = [r for r in rows if len(r) == 12 and r[11].strip()]
-        want = words.lower().split()
+        want, found = words.lower().split(), []
         for i in range(len(rows)):
             if [r[11].lower().strip(".,:") for r in rows[i:i + len(want)]] == [w.strip(".,:") for w in want]:
                 r = rows[i]
-                yield (int(r[6]) + int(r[8]) // 2) // 2, (int(r[7]) + int(r[9]) // 2) // 2
+                found.append(((int(r[6]) + int(r[8]) // 2) // size, (int(r[7]) + int(r[9]) // 2) // size))
+        return found
 
     def click_text(self, words):
         """Clicks the first place where these words are written."""
-        at = next(self.where(words), None)
-        if at: self.click(*at)
-        return bool(at)
+        found = self.where(words)
+        if found: self.click(*found[0])
+        return bool(found)
 
     def type(self, text):
         special = {" ": "spc", "\\": "backslash", ".": "dot", ":": ("shift", "semicolon"), "-": "minus", "/": "slash", "\n": "ret", "_": ("shift", "minus"), "=": "equal", "&": ("shift", "7"), "\"": ("shift", "apostrophe"), ",": "comma", ";": "semicolon", ">": ("shift", "dot"), "|": ("shift", "backslash"), "%": ("shift", "5"), "(": ("shift", "9"), ")": ("shift", "0")}

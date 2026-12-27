@@ -8,7 +8,7 @@ assert os.environ.get("CI"), "This is only for GitHub's machines."
 def sh(cmd, ok=True):
     print("$", cmd, flush=True)
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    print((r.stdout + r.stderr)[-6000:], flush=True)
+    print((r.stdout + r.stderr)[-20000:], flush=True)
     if ok and r.returncode: raise SystemExit(f"failed: {cmd}")
     return r.stdout.strip()
 
@@ -75,14 +75,14 @@ def ubuntu():
     img = make("keep", 12, iso, "0=Linux that", "2=3")
     v = VM([img], name="ubuntu-keep")
     v.see(120, "Try or Install"); v.key("ret")
-    v.see(400, "Choose your language", "Welcome to Ubuntu")
+    v.see(400, "Choose your language", "Welcome to Ubuntu", "Type to search")
     time.sleep(20); v.stop()
     look = mounted(img, 2, "sudo find . -maxdepth 3 | head -40; test -d upper/etc")
     assert "upper/etc" in look, "nothing was kept"
-    both(make("exact", 8, iso), "ubuntu-exact", 400, "Choose your language", "Welcome to Ubuntu", menu="Try or Install")
+    both(make("exact", 8, iso), "ubuntu-exact", 400, "Choose your language", "Welcome to Ubuntu", "Type to search", menu="Try or Install")
 
 def files():
-    for name, gb, seen in (("arch", 4, ["root@archiso"]), ("fedora", 5, ["Install Fedora", "Welcome to Fedora", "Not Now"])):
+    for name, gb, seen in (("arch", 4, ["root@archiso"]), ("fedora", 5, ["Install Fedora", "Welcome to Fedora", "Not Now", "Live System User"])):
         img = make(name, gb, f"/mnt/{name}.iso", "0=Copied files")
         same(img, f"/mnt/{name}.iso")
         for n in range(3 if name == "fedora" else 1):

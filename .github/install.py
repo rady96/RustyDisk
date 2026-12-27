@@ -123,7 +123,7 @@ def window(v):
 def apply(v):
     v.see(20, "Waiting for Apply")
     # The button is on the line of these words, below the right end of Refresh.
-    v.click(next(v.where("Refresh"))[0], next(v.where("Waiting for Apply"))[1])
+    v.click(v.where("Refresh")[0][0], v.where("Waiting for Apply")[0][1])
     for _ in range(4):
         time.sleep(2); t = v.text().lower()
         # Cancel has the focus here, so that Enter alone erases nothing.
@@ -147,13 +147,18 @@ def rescue():
     v.see(300, "Pick a disk or partition"); time.sleep(3)
     assert click(v, "Boot"); time.sleep(2); assert click(v, "Repair startup files")
     v.see(20, "Pick the drive Windows is on"); v.key("c"); time.sleep(1); v.shot("drive"); v.key("ret")
-    apply(v); v.stop()
+    apply(v); v.key("ret"); time.sleep(20); v.stop() # until everything is really on the disk
     v = VM(["/mnt/c.img"], name="repaired", usb=False)
     v.see(400, *DESKTOP); v.stop()
 
 def portable():
     v = VM(["/mnt/portable.img"], name="portable-uefi")
-    drive(v, 2400, DESKTOP, OOBE); time.sleep(20); off(v)
+    try: drive(v, 2400, DESKTOP, OOBE); time.sleep(20); off(v)
+    except SystemExit:
+        # What Windows itself wrote down about its first start.
+        v.stop(); dev = sh("sudo losetup -rfP --show /mnt/portable.img")
+        sh(f"mkdir -p /tmp/to; sudo mount -o ro {dev}p2 /tmp/to; cd /tmp/to/Windows/Panther; sudo ls -lt . UnattendGC; sudo tail -n 60 setupact.log setuperr.log UnattendGC/setupact.log UnattendGC/setuperr.log | cut -c1-220; cd /; sudo umount /tmp/to")
+        raise
 
 def to_gpt():
     disks = ["/mnt/portable.img", "/mnt/tools.img"]
