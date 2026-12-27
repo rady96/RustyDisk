@@ -189,8 +189,12 @@ fn change(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
                 return tools::shrink_with_diskpart(d.index, p.number, (p.span.len - *len) / MIB);
             }
             // Shrinking may have to move files out of the way, which Windows' storage service does.
-            // The size is absolute, so running it twice cannot shrink twice.
-            tools::powershell(&format!("Update-HostStorageCache; Resize-Partition -DiskNumber {} -PartitionNumber {} -Size {len}", d.index, p.number)).map(|_| ())
+            // It sometimes just says "Failed" while it is busy with another disk. The size is absolute, so running it twice cannot shrink twice.
+            let shrink = || tools::powershell(&format!("Update-HostStorageCache; Resize-Partition -DiskNumber {} -PartitionNumber {} -Size {len}", d.index, p.number)).map(|_| ());
+            shrink().or_else(|_| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                shrink()
+            })
         }
         Op::Letter { at, letter } => disk::set_letter(vol(at)?, *letter).map_err(say("Could not change the letter")),
         Op::Active { at } => disk::set_mbr(&raw()?.0, *at, None, true).map_err(say(table)),
