@@ -32,24 +32,28 @@ def mounted(img, part, cmd):
     try: return sh(f"sudo mkdir -p /tmp/look && sudo mount -o ro,noload {dev}p{part} /tmp/look 2>/dev/null || sudo mount -o ro {dev}p{part} /tmp/look; cd /tmp/look && ({cmd}); cd / && sudo umount /tmp/look")
     finally: sh(f"sudo losetup -d {dev}")
 
-def both(img, name, seconds, *words, memory=4096):
+def both(img, name, seconds, *words, menu=None):
     """Old PCs and new PCs both have to start it."""
     for uefi in (False, True):
-        v = VM([img], uefi=uefi, name=f"{name}-{'uefi' if uefi else 'bios'}", snapshot=True, memory=memory)
+        v = VM([img], uefi=uefi, name=f"{name}-{'uefi' if uefi else 'bios'}", snapshot=True)
+        if menu: v.see(120, menu); v.key("ret")
         v.see(seconds, *words); v.stop()
 
 def debian():
     iso = "/mnt/debian.iso"
-    both(make("exact", 4, iso), "debian-exact", 180, "user@debian", "debian login")
+    both(make("exact", 4, iso), "debian-exact", 180, "user@debian", "debian login", menu="Live system")
     img = make("keep", 5, iso, "0=Linux that", "2=1")
     v = VM([img], name="debian-keep")
+    v.see(120, "Live system"); v.key("ret")
     v.see(240, "user@debian")
     v.type("echo kept > proof; sync; sudo poweroff\n")
     assert gone(v, 90), "it did not turn off"
     print(mounted(img, 2, "sudo find . -maxdepth 4 | head -30"))
     v = VM([img], name="debian-again")
+    v.see(120, "Live system"); v.key("ret")
     v.see(240, "user@debian")
     v.type("cat proof\n"); v.see(20, "kept"); v.stop()
+    prove()
 
 def gone(v, seconds):
     end = time.time() + seconds
@@ -63,11 +67,12 @@ def ubuntu():
     iso = "/mnt/ubuntu.iso"
     img = make("keep", 12, iso, "0=Linux that", "2=3")
     v = VM([img], name="ubuntu-keep")
-    v.see(400, "Choose your language", "Welcome", "Install Ubuntu")
-    v.stop()
+    v.see(120, "Try or Install"); v.key("ret")
+    v.see(400, "Choose your language", "Welcome to Ubuntu")
+    time.sleep(20); v.stop()
     look = mounted(img, 2, "sudo find . -maxdepth 3 | head -40; test -d upper/etc")
     assert "upper/etc" in look, "nothing was kept"
-    both(make("exact", 8, iso), "ubuntu-exact", 400, "Choose your language", "Welcome", "Install Ubuntu")
+    both(make("exact", 8, iso), "ubuntu-exact", 400, "Choose your language", "Welcome to Ubuntu", menu="Try or Install")
 
 def files():
     v = VM([make("arch", 4, "/mnt/arch.iso", "0=Copied files")], name="arch-files")

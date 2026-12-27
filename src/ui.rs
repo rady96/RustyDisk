@@ -28,7 +28,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Gdi::*, GdiPlus::{GdiplusStartup, GdiplusStartupInput}},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetErrorMode}, LibraryLoader::GetModuleHandleW},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::IsUserAnAdmin, WindowsAndMessaging::*},
 };
 
@@ -133,6 +133,7 @@ type Row = (String, Data);
 
 /// What a background job hands back.
 enum Out {
+    Nothing,
     Text(String),
     Rows(String, Vec<Row>),
     /// The steps that did not run, and whether to shut down.
@@ -152,6 +153,8 @@ struct App {
     rows: Vec<Row>,
     status: String,
     job: Option<String>,
+    /// The disks were read at least once.
+    started: bool,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -185,21 +188,38 @@ fn start(name: &str, work: impl FnOnce() -> Result<Out, String> + Send + 'static
     with(|a| a.job = Some(name.into()));
     render();
     thread::spawn(move || {
-        let result = Box::into_raw(Box::new(work()));
+        // Reading a slow or broken disk can take long, so that never happens where clicks are handled.
+        let result: Done = (work(), snapshot());
+        let result = Box::into_raw(Box::new(result));
         unsafe { PostMessageW(WINDOW.load(Relaxed) as HWND, WM_JOB_DONE, 0, result as LPARAM) };
     });
 }
+
+type Done = (Result<Out, String>, std::io::Result<Vec<Disk>>);
 
 fn text_job(name: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
     start(name, || work().map(Out::Text));
 }
 
-fn finished(result: Result<Out, String>) {
-    let hwnd = with(|a| {
+fn finished((result, disks): Done) {
+    let (hwnd, first) = with(|a| {
         a.job = None;
-        a.hwnd
+        match disks {
+            Ok(d) => a.disks = d,
+            Err(e) => a.status = format!("Could not read the disks: {e}"),
+        }
+        (a.hwnd, !std::mem::replace(&mut a.started, true))
     });
     match result {
+        Ok(Out::Nothing) => {
+            show();
+            if first && let Some(s) = unfinished(&with(|a| a.disks.clone())) {
+                let note = "A partition was being moved when the PC stopped. It cannot be used\nuntil the move is finished. Nothing is lost.";
+                if ask(hwnd, "Finish the interrupted move?", note, &[], "Finish", false).is_some() && queue(s.op, s.disk) {
+                    apply(hwnd);
+                }
+            }
+        }
         Ok(Out::Text(t)) => {
             let one_line = !t.contains('\n');
             with(|a| {
@@ -208,14 +228,14 @@ fn finished(result: Result<Out, String>) {
                     a.rows = t.lines().map(|l| (l.to_string(), Data::None)).collect();
                 }
             });
-            refresh();
+            show();
             if with(|a| a.page == 0) && !one_line {
                 message(hwnd, &t, false);
             }
         }
         Ok(Out::Rows(status, rows)) => {
             with(|a| (a.status, a.rows) = (status, rows));
-            refresh();
+            show();
         }
         Ok(Out::Applied(queue, result, off)) => {
             let notes = queue.notes.join("\n\n");
@@ -224,7 +244,7 @@ fn finished(result: Result<Out, String>) {
                 a.pick = None;
                 a.status = if result.is_ok() { "All changes were made.".into() } else { "Stopped. Finished changes were removed from the list.".into() };
             });
-            refresh();
+            show();
             match result {
                 Ok(()) if off => {
                     if let Err(e) = tools::shut_down() {
@@ -240,18 +260,19 @@ fn finished(result: Result<Out, String>) {
         }
         Err(e) => {
             with(|a| a.status = "It did not finish.".into());
-            refresh();
+            show();
             message(hwnd, &e, true);
         }
     }
 }
 
+const READING: &str = "Reading the disks";
+
 fn refresh() {
-    let disks = snapshot();
-    with(|a| match disks {
-        Ok(d) => a.disks = d,
-        Err(e) => a.status = format!("Could not read the disks: {e}"),
-    });
+    start(READING, || Ok(Out::Nothing));
+}
+
+fn show() {
     fill_list();
     render();
 }
@@ -303,7 +324,7 @@ fn view(a: &App, width: i32, height: i32) -> (Vec<Spec>, Option<[i32; 4]>) {
     let busy = a.job.is_some();
     let add = |out: &mut Vec<Spec>, look, text: &str, act, at, on| out.push(Spec { look, icon: icon(act), text: text.into(), act, at, selected: false, full: 0, on });
     for (i, name) in PAGES.iter().enumerate() {
-        add(&mut out, Look::Tab, name, Act::Page(i), [px(12), px(16) + i as i32 * px(44), px(SIDE - 24), px(40)], !busy);
+        add(&mut out, Look::Tab, name, Act::Page(i), [px(12), px(16) + i as i32 * px(44), px(SIDE - 24), px(40)], !busy || a.job.as_deref() == Some(READING));
         out.last_mut().unwrap().selected = a.page == i;
     }
     // The recovery system has no web browser.
@@ -1279,7 +1300,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 0
             }
             WM_JOB_DONE => {
-                finished(*Box::from_raw(lp as *mut Result<Out, String>));
+                finished(*Box::from_raw(lp as *mut Done));
                 0
             }
             WM_COMMAND if ready && wp >> 16 == 0 => {
@@ -1296,7 +1317,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 0
             }
-            WM_CLOSE if ready && with(|a| a.job.is_some()) => {
+            WM_CLOSE if ready && with(|a| a.job.as_deref().is_some_and(|j| j != READING)) => {
                 message(h, "Something is still running. Wait for it to finish, or cancel it if you can.", true);
                 0
             }
@@ -1311,6 +1332,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 pub fn run() {
     unsafe {
+        // Without this, an empty card reader makes Windows stop the app and ask for a disk.
+        SetErrorMode(SEM_FAILCRITICALERRORS);
         let mut token = 0;
         let mut input: GdiplusStartupInput = mem::zeroed();
         input.GdiplusVersion = 1;
@@ -1333,17 +1356,11 @@ pub fn run() {
         WINDOW.store(hwnd as isize, Relaxed);
         let status = if IsUserAnAdmin() == 0 { "Not running as administrator, so disks can be viewed but not changed." } else { "" };
         APP.set(Some(App {
-            hwnd, list, controls: vec![], specs: vec![], page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], status: status.into(), job: None,
+            hwnd, list, controls: vec![], specs: vec![], page: 0, scroll: 0, disks: vec![], queue: Queue::default(), pick: None, rows: vec![], status: status.into(), job: None, started: false,
         }));
         refresh();
         SetTimer(hwnd, 1, 250, None);
         ShowWindow(hwnd, if tools::in_rescue() { SW_SHOWMAXIMIZED } else { SW_SHOW });
-        if let Some(s) = unfinished(&with(|a| a.disks.clone())) {
-            let note = "A partition was being moved when the PC stopped. It cannot be used\nuntil the move is finished. Nothing is lost.";
-            if ask(hwnd, "Finish the interrupted move?", note, &[], "Finish", false).is_some() && queue(s.op, s.disk) {
-                apply(hwnd);
-            }
-        }
         let mut m = mem::zeroed();
         while GetMessageW(&mut m, ptr::null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(hwnd, &m) == 0 {
