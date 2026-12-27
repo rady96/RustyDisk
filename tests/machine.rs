@@ -53,15 +53,15 @@ fn bitlocker() {
     let status = || tools::bitlocker_status().unwrap();
     let key = apply(i, Op::Tool { at: 20 * MIB, job: Job::Encrypt });
     assert!(key.split_whitespace().any(|w| w.split('-').count() == 8 && w.len() == 55), "no recovery key");
-    println!("{}", status());
-    assert!(status().contains("Protection On"));
-    // Decrypting has to wait for encrypting to end.
+    // Protection starts when encrypting ends.
     for _ in 0..60 {
         if !status().contains("Encryption in Progress") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
+    println!("{}", status());
+    assert!(status().contains("Protection On"));
     apply(i, Op::Tool { at: 20 * MIB, job: Job::Decrypt });
     assert_eq!(std::fs::read_to_string(r"S:\a.txt").unwrap(), "kept");
     vdisk::detach(&path).unwrap();

@@ -1337,6 +1337,14 @@ pub fn run() {
         let px = |n: i32| n * GetDpiForSystem() as i32 / 96;
         let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, px(1160), px(720), ptr::null_mut(), ptr::null_mut(), wc.hInstance, ptr::null());
+        // All of it has to be on the screen, above the taskbar, however small the screen is.
+        let (mut r, mut screen): (RECT, MONITORINFO) = mem::zeroed();
+        screen.cbSize = mem::size_of::<MONITORINFO>() as u32;
+        GetWindowRect(hwnd, &mut r);
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut screen);
+        let work = screen.rcWork;
+        let (w, h) = ((r.right - r.left).min(work.right - work.left), (r.bottom - r.top).min(work.bottom - work.top));
+        SetWindowPos(hwnd, ptr::null_mut(), r.left.clamp(work.left, work.right - w), r.top.clamp(work.top, work.bottom - h), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         draw::refresh(hwnd);
         let list = dialog::child(hwnd, "LISTBOX", "Results", WS_TABSTOP | WS_VSCROLL | WS_BORDER | (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32, [0; 4], 100);
         draw::style_list(list);

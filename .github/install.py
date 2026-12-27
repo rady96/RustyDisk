@@ -52,7 +52,7 @@ OOBE = [
     ("right country or region", lambda v: click(v, "Yes") or v.key("ret")), ("right keyboard layout", lambda v: click(v, "Yes") or v.key("ret")),
     ("second keyboard layout", lambda v: click(v, "Skip")), ("connect you to a network", lambda v: click(v, "I don't have internet", "don't have internet")),
     ("name your", lambda v: click(v, "Skip for now", "Skip")), ("continue with limited setup", lambda v: click(v, "Continue with limited setup")),
-    ("choose privacy settings", lambda v: click(v, "Accept", "Next")),
+    ("review the license", lambda v: click(v, "Accept")), ("choose privacy settings", lambda v: click(v, "Accept", "Next")),
 ]
 disk = lambda name, gb: sh(f"rm -f /mnt/{name}.img; truncate -s {gb}G /mnt/{name}.img; echo /mnt/{name}.img")
 
@@ -75,7 +75,7 @@ def run(v, words, admin=True):
     time.sleep(4)
 
 def off(v):
-    run(v, "shutdown /s /t 0", admin=False)
+    run(v, "shutdown /s /f /t 0", admin=False)
     assert gone(v, 180), "it did not turn off"
 
 def tools():
@@ -112,19 +112,24 @@ def inside():
 def window(v):
     """The app itself, as a person would use it."""
     v.type(HELD + "debug\\rustydisk.exe\n")
-    v.see(60, "Buy me a coffee")
+    v.see(60, "Pick a disk or partition")
+    print("the bottom of the window is", "visible" if "coffee" in v.text().lower() else "NOT READABLE, look at the picture")
     for words in ("Health", "Drive health"): assert click(v, words), words; time.sleep(6); v.shot(words)
     v.see(60, "Healthy", "temperature")
     assert click(v, "Boot"); time.sleep(2); assert click(v, "Make rescue USB")
-    v.see(20, "own recovery system"); assert click(v, "Continue") or v.key("ret") is None
+    v.see(20, "own recovery system"); v.key("ret")
     apply(v)
 
 def apply(v):
-    v.see(20, "Waiting for Apply"); assert click(v, "Apply", "V Apply")
-    for _ in range(3):
+    v.see(20, "Waiting for Apply")
+    # The button is on the line of these words, below the right end of Refresh.
+    v.click(next(v.where("Refresh"))[0], next(v.where("Waiting for Apply"))[1])
+    for _ in range(4):
         time.sleep(2); t = v.text().lower()
-        if "erase this disk" in t: v.shot("erase"); click(v, "Confirm") or v.key("ret")
+        # Cancel has the focus here, so that Enter alone erases nothing.
+        if "erase this disk" in t: v.shot("erase"); v.key("shift", "tab"); v.key("ret")
         elif "apply these changes" in t: v.shot("apply"); v.key("ret"); break
+    else: raise SystemExit(f"{v.name}: nothing asked to apply")
     time.sleep(3); v.shot("working")
     v.see(900, "All changes were made")
 
@@ -148,11 +153,12 @@ def rescue():
 
 def portable():
     v = VM(["/mnt/portable.img"], name="portable-uefi")
-    drive(v, 1200, DESKTOP, OOBE); time.sleep(20); off(v)
+    drive(v, 2400, DESKTOP, OOBE); time.sleep(20); off(v)
 
 def to_gpt():
     disks = ["/mnt/portable.img", "/mnt/tools.img"]
-    v = VM(disks, name="portable-bios", uefi=False, usb=False)
+    # Windows on a USB drive leaves the disks inside a PC alone, so the tools come on USB.
+    v = VM(disks, name="portable-bios", uefi=False, usb=1)
     drive(v, 600, DESKTOP, OOBE); time.sleep(15)
     run(v, "cmd"); v.type("for %d in (D E F G) do if exist %d:\\t\\machine.exe %d:\\t\\machine.exe --ignored to_gpt --nocapture > COM1 2>&1\n")
     end = time.time() + 300

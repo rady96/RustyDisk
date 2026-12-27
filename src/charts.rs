@@ -93,7 +93,7 @@ pub fn speed(title: &str, points: Vec<f32>, ends: [&'static str; 2]) -> Option<G
 /// The results of a speed test.
 pub fn speeds(in_order: f64, random: f64, over_time: Vec<f32>) -> Charts {
     let tile = |title: &str, value, note: &str| Gauge { title: title.into(), value, note: note.into(), full: NO_SHARE, bad: false };
-    Charts { gauges: vec![tile("In order", format!("{in_order:.0} MB/s"), "Large files"), tile("Random", format!("{random:.0} per second"), "Small blocks of 4 KB")], graph: speed("Reading speed", over_time, ["Start", "3 seconds later"]) }
+    Charts { gauges: vec![tile("In order", format!("{in_order:.0} MB/s"), "Large files"), tile("Random", format!("{random:.0}/s"), "Small blocks of 4 KB")], graph: speed("Reading speed", over_time, ["Start", "3 seconds later"]) }
 }
 
 /// The results of a surface test.
