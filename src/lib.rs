@@ -2,15 +2,18 @@
 pub const COFFEE: &str = "https://buymeacoffee.com/hiveledger";
 
 pub mod copy;
+mod ext4;
 pub mod fat32;
 pub mod files;
 pub mod glass;
 pub mod gpt;
 pub mod layout;
+pub mod maker;
 pub mod model;
 pub mod ops;
 pub mod recover;
 pub mod table;
+pub mod wim;
 
 #[cfg(windows)]
 pub mod apply;

@@ -44,6 +44,8 @@ pub struct Disk {
     pub extended: Option<Span>,
     /// Holds the running system.
     pub system: bool,
+    /// Can be unplugged, such as a USB drive or memory card.
+    pub usb: bool,
 }
 
 impl Disk {

@@ -1,6 +1,6 @@
 //! Makes a USB drive that starts Windows' own recovery system with RustyDisk in it.
 use crate::{
-    copy::{Progress, Res, say},
+    copy::{Progress, Res, copy_file, say},
     disk::{Disk, Style, snapshot},
     layout::{MIB, Span, human},
     ops::{Op, Queue, Step},
@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -25,27 +25,6 @@ fn image() -> Res<PathBuf> {
         .ok_or("This PC's recovery image was not found. Run \"reagentc /enable\" as administrator, then try again.".into())
 }
 
-fn copy(from: &Path, to: &Path, progress: &mut dyn FnMut(u64) -> bool) -> Res<()> {
-    let what = format!("Could not copy {}", from.file_name().unwrap_or_default().to_string_lossy());
-    let mut source = fs::File::open(from).map_err(say(&what))?;
-    if let Some(dir) = to.parent() {
-        fs::create_dir_all(dir).map_err(say(&what))?;
-    }
-    let mut out = fs::File::create(to).map_err(say(&what))?;
-    let (mut buf, mut done) = (vec![0u8; MIB as usize], 0);
-    loop {
-        let n = source.read(&mut buf).map_err(say(&what))?;
-        if n == 0 {
-            return out.sync_all().map_err(say(&what));
-        }
-        out.write_all(&buf[..n]).map_err(say(&what))?;
-        done += n as u64;
-        if !progress(done) {
-            return Err("Cancelled.".into());
-        }
-    }
-}
-
 /// Deletes the working folder however the work ends.
 struct Work(PathBuf);
 impl Drop for Work {
@@ -60,7 +39,7 @@ fn add_app(wim: &Path, mount: &Path, app: &Path) -> Res<()> {
     let dir = format!("/MountDir:{}", text(mount));
     fs::create_dir(mount).map_err(say("Could not prepare the recovery image"))?;
     let result = tool("Dism.exe", &["/Mount-Image", &format!("/ImageFile:{}", text(wim)), "/Index:1", &dir], "", 0).and_then(|_| {
-        copy(app, &mount.join(r"RustyDisk\rustydisk.exe"), &mut |_| true)?;
+        copy_file(app, &mount.join(r"RustyDisk\rustydisk.exe"), &mut |_| true)?;
         // Closing RustyDisk leads to Windows' usual recovery menu.
         let start = "[LaunchApps]\r\n%SYSTEMDRIVE%\\RustyDisk\\rustydisk.exe\r\n%SYSTEMDRIVE%\\sources\\recovery\\RecEnv.exe\r\n";
         fs::write(mount.join(r"Windows\System32\winpeshl.ini"), start).map_err(say("Could not change the recovery image"))
@@ -96,7 +75,7 @@ pub fn build(d: &Disk, app: &Path, letter: char, progress: Progress) -> Res<()> 
     let work = Work(windows_dir().join("Temp").join(format!("RustyDisk-rescue-{}", std::process::id())));
     fs::create_dir(&work.0).map_err(say("Could not prepare the recovery image"))?;
     let wim = work.0.join("boot.wim");
-    copy(&source, &wim, &mut |n| progress(n * 2 / 5, size))?;
+    copy_file(&source, &wim, &mut |n| progress(n * 2 / 5, size))?;
     add_app(&wim, &work.0.join("mount"), app)?;
     let size = fs::metadata(&wim).map_err(say("Could not read the recovery image"))?.len();
     // FAT32 is the only file system every PC can start from, and it stops at 4 GB per file.
@@ -122,9 +101,9 @@ pub fn build(d: &Disk, app: &Path, letter: char, progress: Progress) -> Res<()> 
 
     let root = PathBuf::from(format!("{letter}:\\"));
     for (from, to) in &files {
-        copy(from, &root.join(to), &mut |_| true)?;
+        copy_file(from, &root.join(to), &mut |_| true)?;
     }
-    copy(&wim, &root.join(r"sources\boot.wim"), &mut |n| progress(size / 2 + n / 2, size))?;
+    copy_file(&wim, &root.join(r"sources\boot.wim"), &mut |n| progress(size / 2 + n / 2, size))?;
     if !arm {
         tool("bootsect.exe", &["/nt60", &format!("{letter}:"), "/force", "/mbr"], "", 0)?;
     }

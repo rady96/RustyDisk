@@ -9,10 +9,9 @@ use windows_sys::Win32::{
     UI::{Controls::{Dialogs::*, *}, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
-pub enum Field {
-    Text(&'static str, String),
-    Choice(&'static str, Vec<String>, usize),
-}
+pub use rustydisk::maker::Field;
+
+const CHECK: i32 = 101;
 
 struct Form {
     fields: Vec<HWND>,
@@ -37,6 +36,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 1
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => draw::field_colors(wp as HDC),
+            WM_NOTIFY if (*(lp as *const NMHDR)).code == NM_CUSTOMDRAW && (*(lp as *const NMHDR)).idFrom == CHECK as usize => draw::check(&*(lp as *const NMCUSTOMDRAW)),
             WM_CLOSE => finish(None),
             WM_COMMAND if matches!((wp & 0xFFFF) as i32, IDOK | IDCANCEL) && wp >> 16 == 0 => {
                 // Enter arrives as OK even while Cancel has the focus.
@@ -45,7 +45,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     return finish(None);
                 }
                 let fields = FORM.with_borrow(|f| f.as_ref().map(|f| f.fields.clone()).unwrap_or_default());
-                finish(Some(fields.into_iter().map(draw::text_of).collect()))
+                finish(Some(fields.into_iter().map(|c| match GetDlgCtrlID(c) {
+                    CHECK => if SendMessageW(c, BM_GETCHECK, 0, 0) == 1 { "1".into() } else { String::new() },
+                    _ => draw::text_of(c),
+                }).collect()))
             }
             _ => DefWindowProcW(h, msg, wp, lp),
         }
@@ -79,7 +82,7 @@ pub fn ask(parent: HWND, title: &str, note: &str, fields: &[Field], ok: &str, da
         RegisterClassW(&wc); // fails harmlessly after the first time
 
         let (width, pad, notes) = (px(480), px(20), note.lines().count() as i32);
-        let height = pad * 2 + notes * px(20) + px(12) + fields.len() as i32 * px(60) + px(34);
+        let height = pad * 2 + notes * px(20) + px(12) + fields.iter().map(|f| px(if matches!(f, Field::Check(..)) { 28 } else { 60 })).sum::<i32>() + px(42);
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut r = RECT { left: 0, top: 0, right: width, bottom: height };
         AdjustWindowRectExForDpi(&mut r, style, 0, 0, draw::DPI.get());
@@ -100,7 +103,16 @@ pub fn ask(parent: HWND, title: &str, note: &str, fields: &[Field], ok: &str, da
         let mut y = pad + notes * px(20) + px(12);
         let mut list = Vec::new();
         for f in fields {
-            let name = match f { Field::Text(n, _) | Field::Choice(n, ..) => *n };
+            let name = match f {
+                Field::Check(name, on) => {
+                    let c = child(hwnd, "BUTTON", name, WS_TABSTOP | BS_AUTOCHECKBOX as u32, [pad, y, inner, px(26)], CHECK);
+                    SendMessageW(c, BM_SETCHECK, *on as usize, 0);
+                    list.push(c);
+                    y += px(28);
+                    continue;
+                }
+                Field::Text(n, _) | Field::Choice(n, ..) => *n,
+            };
             look(child(hwnd, "STATIC", name, draw::SS_OWNERDRAW, [pad, y, inner, px(20)], -1), Look::Title);
             let at = [pad, y + px(22), inner, px(26)];
             let c = match f {
@@ -117,11 +129,13 @@ pub fn ask(parent: HWND, title: &str, note: &str, fields: &[Field], ok: &str, da
                     SendMessageW(c, CB_SETCURSEL, *pick, 0);
                     c
                 }
+                Field::Check(..) => unreachable!(),
             };
             draw::style_field(c, matches!(f, Field::Choice(..)));
             list.push(c);
             y += px(60);
         }
+        y += px(8);
         let (bw, bh) = (px(130), px(34));
         let b = WS_TABSTOP | BS_OWNERDRAW as u32;
         let go = child(hwnd, "BUTTON", ok, b, [width - pad - bw, y, bw, bh], IDOK);

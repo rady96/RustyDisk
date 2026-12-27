@@ -261,6 +261,77 @@ pub fn write_iso(path: &Path, to: &Disk, progress: Progress) -> Res<()> {
     Ok(())
 }
 
+/// Copies one file. `progress` gets the bytes copied so far.
+pub(crate) fn copy_file(from: &Path, to: &Path, progress: &mut dyn FnMut(u64) -> bool) -> Res<()> {
+    let what = format!("Could not copy {}", from.file_name().unwrap_or_default().to_string_lossy());
+    let mut source = File::open(from).map_err(say(&what))?;
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir).map_err(say(&what))?;
+    }
+    let mut out = File::create(to).map_err(say(&what))?;
+    let (mut buf, mut done) = (vec![0u8; MIB as usize], 0);
+    loop {
+        let n = source.read(&mut buf).map_err(say(&what))?;
+        if n == 0 {
+            // Waiting for every small file would take ages. They are written out together at the end.
+            return if done > MIB { out.sync_all().map_err(say(&what)) } else { Ok(()) };
+        }
+        out.write_all(&buf[..n]).map_err(say(&what))?;
+        done += n as u64;
+        if !progress(done) {
+            return Err(CANCELLED.into());
+        }
+    }
+}
+
+/// Fills a disk with a pattern that is different everywhere, then reads it back. Finds bad spots, and drives that
+/// claim to be larger than they are: those answer with what was written somewhere else.
+pub fn prove(d: &Disk, progress: Progress) -> Res<String> {
+    if d.system {
+        return Err(format!("The disk running {OS} cannot be tested this way."));
+    }
+    let _locks = lock(d, whole(d))?;
+    let raw = Raw::disk(d.index, true).map_err(say("Could not open the disk"))?;
+    let (mut page, mut other) = (buffer(), buffer());
+    let (b, got) = (as_bytes(&mut page), as_bytes(&mut other));
+    let seed = u64::from_le_bytes(random_id()[..8].try_into().unwrap()) | 1;
+    let fill = |b: &mut [u8], at: u64| {
+        let mut x = seed ^ (at / MIB + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for w in b.chunks_exact_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            w.copy_from_slice(&x.to_le_bytes());
+        }
+    };
+    let (mut bad, mut first) = (0u64, None);
+    for (at, n) in chunks(d.size) {
+        if !progress(at, d.size * 2) {
+            return Err(CANCELLED.into());
+        }
+        fill(b, at);
+        // Reading it back will show what did not arrive.
+        let _ = raw.write(at, &b[..n]);
+    }
+    let _ = raw.flush();
+    for (at, n) in chunks(d.size) {
+        if !progress(d.size + at, d.size * 2) {
+            return Err(CANCELLED.into());
+        }
+        fill(b, at);
+        if raw.read(at, &mut got[..n]).is_err() || got[..n] != b[..n] {
+            bad += 1;
+            first.get_or_insert(at);
+        }
+    }
+    clear_ends(&raw, whole(d))?;
+    raw.refresh();
+    Ok(match first {
+        None => format!("All {} work. Every spot kept what was written to it.", human(d.size)),
+        Some(at) => format!("Do not trust this drive. {bad} of {} MB did not keep what was written, starting at {}.\nIt is failing, or it is a fake that is smaller than it claims.", d.size.div_ceil(MIB), human(at)),
+    })
+}
+
 /// Overwrites `span` with zeros.
 pub fn wipe(d: &Disk, span: Span, progress: Progress) -> Res<()> {
     if d.system {
@@ -297,13 +368,24 @@ pub(crate) fn clear_ends(raw: &Raw, span: Span) -> Res<()> {
 pub fn format_fat32(d: &Disk, span: Span, label: &str) -> Res<()> {
     let id = random_id();
     let plan = crate::fat32::plan(span.start, span.len, d.sector, label, u32::from_le_bytes(id[..4].try_into().unwrap()))?;
+    write_plan(d, span, plan)
+}
+
+/// Formats a partition as ext4. `file` is a name and contents to put on it.
+pub(crate) fn format_ext4(d: &Disk, span: Span, label: &str, file: Option<(&str, &[u8])>) -> Res<()> {
+    write_plan(d, span, crate::ext4::plan(span.len, label, random_id(), file)?)
+}
+
+fn write_plan(d: &Disk, span: Span, plan: crate::fat32::Plan) -> Res<()> {
     let _locks = lock(d, span)?;
     let raw = Raw::disk(d.index, true).map_err(say("Could not open the disk"))?;
     let mut page = buffer();
     let b = as_bytes(&mut page);
     (|| {
-        for (at, n) in chunks(plan.zero.next_multiple_of(d.sector)) {
-            raw.write(span.start + at, &b[..n])?;
+        for (start, len) in &plan.zero {
+            for (at, n) in chunks(len.next_multiple_of(d.sector)) {
+                raw.write(span.start + start + at, &b[..n])?;
+            }
         }
         for (at, data) in &plan.writes {
             b[..data.len()].copy_from_slice(data);

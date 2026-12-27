@@ -1,9 +1,9 @@
 //! FAT32 formatter, because Windows refuses to make FAT32 volumes above 32 GB.
 use crate::layout::MIB;
 
-/// Data to write, as (offset in the partition, bytes). `zero` bytes at the start must be cleared first.
+/// Data to write, as (offset in the partition, bytes). The `zero` ranges, (offset, length), must be cleared first.
 pub struct Plan {
-    pub zero: u64,
+    pub zero: Vec<(u64, u64)>,
     pub writes: Vec<(u64, Vec<u8>)>,
 }
 
@@ -72,7 +72,7 @@ pub fn plan(start: u64, len: u64, sector: u64, label: &str, serial: u32) -> Resu
     }
     // The main boot sector goes last, so a half-finished format is never mistaken for a good one.
     writes.push((0, boot));
-    Ok(Plan { zero: (data + spc) * sector, writes })
+    Ok(Plan { zero: vec![(0, (data + spc) * sector)], writes })
 }
 
 #[cfg(test)]

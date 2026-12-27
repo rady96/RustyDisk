@@ -90,7 +90,7 @@ pub fn read_disk(index: u32) -> io::Result<Disk> {
     let model = format!("{} {}", text(d.VendorIdOffset), text(d.ProductIdOffset)).trim().to_string();
     let serial = text(d.SerialNumberOffset);
 
-    let mut disk = Disk { index, model, serial, size, sector, style: Style::Raw, usable: Span { start: 0, len: 0 }, parts: vec![], extended: None, system: false };
+    let mut disk = Disk { index, model, serial, size, sector, style: Style::Raw, usable: Span { start: 0, len: 0 }, parts: vec![], extended: None, system: false, usb: d.BusType == BusTypeUsb || d.RemovableMedia != 0 };
     let buf = query(&h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], 16 << 10)?;
     let l = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
     let mbr_limit = size.min((u32::MAX as u64 + 1) * sector);

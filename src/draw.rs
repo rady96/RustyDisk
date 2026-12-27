@@ -219,6 +219,35 @@ pub fn text_of(hwnd: HWND) -> String {
     }
 }
 
+/// Draws a check box in this app's colours, which Windows does not offer in the dark theme.
+pub fn check(d: &NMCUSTOMDRAW) -> LRESULT {
+    if d.dwDrawStage != CDDS_PREPAINT {
+        return CDRF_DODEFAULT as _;
+    }
+    let t = THEME.get();
+    unsafe {
+        let on = SendMessageW(d.hdr.hwndFrom, BM_GETCHECK, 0, 0) == 1;
+        let mut r = d.rc;
+        fill(d.hdc, &r, t.back);
+        SetBkMode(d.hdc, TRANSPARENT as _);
+        if on {
+            round(d.hdc, &RECT { left: r.left + 1, top: (r.top + r.bottom) / 2 - px(8), right: r.left + 1 + px(16), bottom: (r.top + r.bottom) / 2 + px(8) }, px(3), Some((t.accent, px(16))), None);
+        }
+        let mut part = |font: usize, text: &[u16], left: i32, c| {
+            SelectObject(d.hdc, FONTS.get()[font] as _);
+            SetTextColor(d.hdc, c);
+            r.left = d.rc.left + left;
+            DrawTextW(d.hdc, text.as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        };
+        if on { part(3, &[0xE73E, 0], 1, t.on_accent) } else { part(3, &[0xE739, 0], 1, t.muted) }
+        part(0, &wide(&text_of(d.hdr.hwndFrom)), px(26), t.text);
+        if d.uItemState & CDIS_FOCUS != 0 {
+            round(d.hdc, &d.rc, px(4), None, Some((t.text, 1, false)));
+        }
+    }
+    CDRF_SKIPDEFAULT as _
+}
+
 /// Draws a button or label into memory first, so it never flickers.
 pub fn draw_item(d: &DRAWITEMSTRUCT) {
     use Look::*;

@@ -35,6 +35,7 @@ pub(crate) struct Found {
     pub size: u64,
     pub sector: u64,
     pub system: bool,
+    pub usb: bool,
     /// By partition number. 0 is a file system that fills the disk without a partition table. Without a file
     /// system name, it is looked up on the disk.
     pub vols: HashMap<u32, Volume>,
@@ -147,7 +148,7 @@ pub fn snapshot() -> io::Result<Vec<Disk>> {
     Ok(found.into_iter().map(|mut f| {
         let mut d = Disk {
             index: f.index, model: std::mem::take(&mut f.model), serial: std::mem::take(&mut f.serial), size: f.size, sector: f.sector,
-            style: Style::Raw, usable: Span { start: MIB, len: f.size - MIB }, parts: vec![], extended: None, system: f.system,
+            style: Style::Raw, usable: Span { start: MIB, len: f.size - MIB }, parts: vec![], extended: None, system: f.system, usb: f.usb,
         };
         // Fills the disk, so nobody mistakes it for an empty one.
         let mut fill = |name: &str, vol| d.parts.push(Partition { number: 0, span: Span { start: 0, len: f.size }, kind: (0, 0, 0, [0; 8]), name: name.into(), active: false, vol });

@@ -4,6 +4,7 @@ use crate::{
     copy::{self, Progress, Res, say},
     disk::{self, Disk, FORMATS, OS, Partition, Style, Volume, snapshot},
     layout::{MIB, Span, check_fit, gaps, human},
+    maker::{self, Make},
 };
 use std::path::PathBuf;
 
@@ -35,6 +36,7 @@ pub enum With {
     Iso(PathBuf),
     /// Uses this drive letter while it is made.
     Rescue(char),
+    Usb(Box<Make>),
 }
 
 /// Partitions are named by where they start, because numbers can change as the list runs.
@@ -51,6 +53,8 @@ pub enum Op {
     Letter { at: u64, letter: Option<char> },
     Active { at: u64 },
     Wipe { at: Option<u64> },
+    /// Writes to every spot of a disk and reads it back.
+    Prove,
     /// Erases a disk and gives it one partition of full size.
     FormatDisk { style: Style, fs: String, label: String, letter: Option<char> },
     Replace(With),
@@ -62,7 +66,7 @@ pub enum Op {
 impl Op {
     /// Replaces everything on the disk.
     pub fn takes_disk(&self) -> bool {
-        matches!(self, Op::Erase | Op::Wipe { at: None } | Op::FormatDisk { .. } | Op::Replace(_))
+        matches!(self, Op::Erase | Op::Prove | Op::Wipe { at: None } | Op::FormatDisk { .. } | Op::Replace(_))
     }
 
     pub fn loses_files(&self) -> bool {
@@ -102,11 +106,13 @@ impl Step {
             Op::Active { .. } => format!("Mark a partition on {d} as active"),
             Op::Wipe { at: None } => format!("Wipe all of {d} with zeros"),
             Op::Wipe { .. } => format!("Wipe a partition on {d} with zeros"),
+            Op::Prove => format!("Test every spot of {d}"),
             Op::FormatDisk { fs, .. } => format!("Format all of {d} as {fs}"),
             Op::Replace(With::Clone(from)) => format!("Clone {} onto {d}", disk::name(from.index)),
             Op::Replace(With::Image(f)) => format!("Restore {} onto {d}", file_name(f)),
             Op::Replace(With::Iso(f)) => format!("Write {} to {d}", file_name(f)),
             Op::Replace(With::Rescue(_)) => format!("Turn {d} into a rescue USB"),
+            Op::Replace(With::Usb(m)) => format!("Turn {d} into a {} from {}", m.describe(), file_name(&m.iso)),
             Op::ToGpt => format!("Convert {d} to GPT"),
             Op::Tool { job, .. } => match job {
                 Job::Check => format!("Check a partition on {d} for errors"),
@@ -193,7 +199,7 @@ pub fn preview(d: &mut Disk, op: &Op) -> Res<()> {
         return Err("Set up this disk first.".into());
     }
     match op {
-        Op::Erase | Op::Wipe { at: None } => {
+        Op::Erase | Op::Prove | Op::Wipe { at: None } => {
             d.parts.clear();
             d.style = Style::Raw;
         }
@@ -327,7 +333,10 @@ pub fn preview(d: &mut Disk, op: &Op) -> Res<()> {
             d.parts.iter_mut().filter_map(|p| p.vol.as_mut()).for_each(|v| v.mounts.clear());
         }
         Op::Replace(with) => {
-            let name = match with { With::Image(f) | With::Iso(f) => format!("From {}", file_name(f)), _ => "Rescue USB".into() };
+            if cfg!(target_os = "macos") && matches!(with, With::Usb(_)) {
+                return Err("This is not available on macOS yet. Use Write ISO instead.".into());
+            }
+            let name = match with { With::Image(f) | With::Iso(f) => format!("From {}", file_name(f)), With::Usb(_) => "Bootable USB".into(), _ => "Rescue USB".into() };
             // Its partitions are only known once it is there, so nothing else can be planned on it.
             d.style = Style::Raw;
             d.parts = vec![Partition { number: 0, span: Span { start: 0, len: d.size }, kind: (0, 0, 0, [0; 8]), name, active: false, vol: None }];
@@ -436,6 +445,8 @@ fn carry_out(d: &Disk, op: &Op, progress: Progress) -> Res<String> {
         Op::Replace(With::Clone(from)) => copy::clone_disk(from, d, progress).map(done),
         Op::Replace(With::Image(f)) => copy::restore_image(f, d, progress).map(done),
         Op::Replace(With::Iso(f)) => copy::write_iso(f, d, progress).map(done),
+        Op::Replace(With::Usb(m)) => maker::build(d, m, progress),
+        Op::Prove => copy::prove(d, progress),
         Op::FormatDisk { style, fs, label, letter } => {
             let again = || snapshot().map_err(say("Could not read the disks"))?.into_iter().find(|n| n.index == d.index).ok_or("That disk is no longer connected.".to_string());
             run(d, &Op::Erase, progress)?;
@@ -455,7 +466,7 @@ mod tests {
         let part = |number, start: u64, len: u64, kind| Partition { number, span: Span { start: start * MIB, len: len * MIB }, kind, name: String::new(), active: false, vol: None };
         Disk {
             index: 1, model: "Test".into(), serial: "1".into(), size: 1000 * MIB, sector: 512, style: Style::Gpt,
-            usable: Span { start: MIB, len: 998 * MIB }, parts: vec![part(1, 1, 100, EFI), part(2, 101, 400, BASIC)], extended: None, system,
+            usable: Span { start: MIB, len: 998 * MIB }, parts: vec![part(1, 1, 100, EFI), part(2, 101, 400, BASIC)], extended: None, system, usb: true,
         }
     }
     fn step(op: Op) -> Step {

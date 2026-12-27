@@ -117,7 +117,7 @@ fn mounts() -> io::Result<Vec<(String, String)>> {
 
 /// Each device with the disk it ends up on, following encryption, RAID and LVM.
 fn devices() -> io::Result<Vec<(HashMap<String, String>, Vec<String>)>> {
-    let text = tool("Could not list the disks", "lsblk", &["-P", "-b", "-o", "KNAME,PKNAME,TYPE,FSTYPE,LABEL,MODEL,SERIAL,RO"]).map_err(io::Error::other)?;
+    let text = tool("Could not list the disks", "lsblk", &["-P", "-b", "-o", "KNAME,PKNAME,TYPE,FSTYPE,LABEL,MODEL,SERIAL,RO,HOTPLUG"]).map_err(io::Error::other)?;
     let all: Vec<HashMap<String, String>> = text.lines().map(|l| pairs(l).into_iter().map(|(k, v)| (k.to_string(), v)).collect()).collect();
     let up = |n: &str| all.iter().filter(|r| r["KNAME"] == n).map(|r| r["PKNAME"].clone()).filter(|p| !p.is_empty()).collect::<Vec<_>>();
     Ok(all.iter().map(|r| {
@@ -172,6 +172,7 @@ pub fn disks() -> io::Result<Vec<Found>> {
             index, size: size * 512, sector: number("queue/logical_block_size").unwrap_or(512), vols,
             model: if r["TYPE"] == "loop" { "Disk image".into() } else { r["MODEL"].trim().to_string() },
             serial: r["SERIAL"].trim().to_string(),
+            usb: r["HOTPLUG"] == "1",
             system: mounted.iter().any(|m| is_system(&m.1) && on_it(&m.0)),
         });
     }
@@ -245,10 +246,11 @@ pub fn check(index: u32, number: u32, fs: &str, fix: bool) -> Res<String> {
 }
 
 /// A folder only root can reach, with a partition mounted in it for a moment.
-fn mounted<R>(dev: &str, f: impl FnOnce(&str) -> Res<R>) -> Res<R> {
-    let dir = format!("/run/rustydisk-{}", std::process::id());
+pub(crate) fn mounted<R>(dev: &str, options: &str, f: impl FnOnce(&str) -> Res<R>) -> Res<R> {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = format!("/run/rustydisk-{}-{}", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("Could not make {dir}: {e}"))?;
-    let r = tool("Could not open the partition", "mount", &[dev, &dir]).and_then(|_| {
+    let r = tool("Could not open the partition", "mount", &["-o", options, dev, &dir]).and_then(|_| {
         let r = f(&dir);
         tool("Could not close the partition", "umount", &[&dir]).and(r)
     });
@@ -276,7 +278,7 @@ pub fn resize(d: &Disk, p: &Partition, fs: &str, len: u64) -> Res<()> {
         "ext4" => tool(fail, "resize2fs", &[&dev, &format!("{}K", len / 1024)])?,
         // After a resize NTFS asks for a check, which only the doubled --force accepts. It was checked above.
         "NTFS" => tool(fail, "ntfsresize", &["--force", "--force", "--size", &len.to_string(), &dev])?,
-        _ => mounted(&dev, |at| tool(fail, "btrfs", &["filesystem", "resize", &if grow { "max".into() } else { len.to_string() }, at]))?,
+        _ => mounted(&dev, "rw", |at| tool(fail, "btrfs", &["filesystem", "resize", &if grow { "max".into() } else { len.to_string() }, at]))?,
     };
     let _ = tool("udev", "udevadm", &["settle", "--timeout=10"]);
     if grow { Ok(()) } else { set_length(d, p, len) }

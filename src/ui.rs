@@ -10,6 +10,7 @@ use rustydisk::{
     files,
     glass::HEIGHT,
     layout::{MIB, Span, gaps, human},
+    maker,
     apply::{guard, unfinished},
     ops::{Job, With, Op, Queue, Step},
     recover::{self, Deleted},
@@ -52,7 +53,7 @@ enum Act {
     Health, Speed, Surface, Optimize, Weekly, BitStatus, BitOn, BitOff,
     Lost, Undelete, BringBack, SaveFiles,
     Space, Large, Duplicates, Junk, Recycle, Shred, MoveFolder, OpenFile, ShowFile,
-    RepairBoot, BootEntries, MakeRescue,
+    RepairBoot, BootEntries, MakeRescue, MakeUsb, GetIso, Sums, Prove,
 }
 
 /// The icon for an action, from Windows' own icon font.
@@ -102,7 +103,11 @@ fn icon(act: Act) -> u16 {
         Act::MoveFolder => 0xE8DE,
         Act::RepairBoot => 0xE90F,
         Act::BootEntries => 0xE8FD,
-        Act::MakeRescue => 0xE88E,
+        Act::MakeUsb => 0xE88E,
+        Act::MakeRescue => 0xE95E,
+        Act::GetIso => 0xE896,
+        Act::Sums => 0xE8D7,
+        Act::Prove => 0xE9D9,
         Act::None | Act::Waiting | Act::Select(_) => 0,
     }
 }
@@ -413,7 +418,9 @@ fn view(a: &App, width: i32, height: i32) -> (Vec<Spec>, Option<[i32; 4]>) {
                 ("Duplicate files", "Extra copies of the same file", Act::Duplicates), ("Junk files", "Temporary files over a day old", Act::Junk),
                 ("Move a folder", "To another drive, leaving a link", Act::MoveFolder), ("Shred a file", "Overwrites it, then deletes it", Act::Shred),
             ]),
-            _ => ("Repair how a PC starts, or make a USB drive that can fix one that does not start.", &[
+            _ => ("Make USB drives that a PC can start from, and repair how a PC starts.", &[
+                ("Make bootable USB", "From a Windows or Linux ISO file", Act::MakeUsb), ("Get an ISO", "Official Windows and Linux downloads", Act::GetIso),
+                ("Check an ISO", "Its MD5, SHA-1, SHA-256 and SHA-512", Act::Sums), ("Test a USB drive", "Finds bad spots and fake sizes", Act::Prove),
                 ("Make rescue USB", "Starts a PC straight into RustyDisk", Act::MakeRescue), ("Repair startup files", "Writes them again", Act::RepairBoot),
                 ("Firmware boot entries", "What this PC can start from", Act::BootEntries),
             ]),
@@ -491,7 +498,7 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
                     v.push(("Convert to GPT", Act::ToGpt));
                 }
             } else {
-                v.extend([("Clone to another disk", Act::Clone), ("Back up to a file", Act::Backup), ("Restore from a file", Act::Restore), ("Write ISO", Act::Iso), ("Format disk", Act::FormatDisk), ("Erase", Act::Erase), ("Wipe zero", Act::Wipe)]);
+                v.extend([("Clone to another disk", Act::Clone), ("Back up to a file", Act::Backup), ("Restore from a file", Act::Restore), ("Make bootable", Act::Iso), ("Format disk", Act::FormatDisk), ("Erase", Act::Erase), ("Wipe zero", Act::Wipe)]);
             }
             let why = if d.system { ".  Windows runs from here, so pick one of its partitions instead." } else { "" };
             (format!("Disk {i}  {}{why}", d.model), v)
@@ -622,6 +629,35 @@ fn letter_of(s: &str) -> Option<char> {
 const SYSTEMS: [&str; 3] = ["NTFS", "exFAT", "FAT32"];
 fn systems() -> Vec<String> {
     SYSTEMS.map(String::from).to_vec()
+}
+
+const NO_USB: &str = "Plug in a USB drive first.\n\nTo use another kind of disk, right click it on the Disks page.";
+
+/// Asks for an ISO and what to do with it, and queues that for one of `disks`.
+fn make_usb(hwnd: HWND, disks: Vec<Disk>) {
+    let Some(path) = dialog::pick_file(hwnd, ("Disc image", "*.iso;*.img"), None) else { return };
+    let iso = unsafe {
+        let old = SetCursor(LoadCursorW(ptr::null_mut(), IDC_WAIT));
+        let iso = maker::look(&path);
+        SetCursor(old);
+        iso
+    };
+    let (iso, more) = match iso.and_then(|i| maker::questions(&i).map(|q| (i, q))) { Ok(x) => x, Err(e) => return message(hwnd, &e, true) };
+    let names: Vec<String> = disks.iter().map(|d| format!("Disk {}  {}  {}", d.index, d.model, human(d.size))).collect();
+    let mut fields = vec![Field::Choice("Disk", names.clone(), 0)];
+    fields.extend(more);
+    let note = format!("{}\nEverything on the disk will be erased once you press Apply.", path.file_name().unwrap_or_default().to_string_lossy());
+    let Some(mut a) = ask(hwnd, "Make bootable USB", &note, &fields, "Add", false) else { return };
+    let Some(d) = names.iter().position(|n| *n == a[0]).map(|i| &disks[i]) else { return };
+    if with(|a| on_disk(a, &path, d.index)) {
+        return message(hwnd, "That file is on the disk you are about to erase.", true);
+    }
+    a.remove(0);
+    let letter = with(|a| free_letters(&a.disks)).last().and_then(|l| letter_of(l));
+    match maker::decide(path, &iso, &a, letter) {
+        Ok(op) => if queue(op, d.index) { to_disks() },
+        Err(e) => message(hwnd, &e, true),
+    }
 }
 
 /// Lets the user choose one of the disks `ok` accepts.
@@ -841,13 +877,45 @@ fn act(what: Act) {
             }
             text_job("Backing up", move || copy::save_image(&d, &path, &mut progress).map(|_| "The backup was saved.".into()));
         }
-        (Act::Restore | Act::Iso, Some(Pick::Disk(i))) => {
-            let iso = what == Act::Iso;
-            let Some(path) = dialog::pick_file(hwnd, if iso { ("Disc image", "*.iso;*.img") } else { ("RustyDisk image", "*.rdimg") }, None) else { return };
+        (Act::Restore, Some(Pick::Disk(i))) => {
+            let Some(path) = dialog::pick_file(hwnd, ("RustyDisk image", "*.rdimg"), None) else { return };
             if with(|a| on_disk(a, &path, i)) {
                 return message(hwnd, "That file is on the disk you are about to replace.", true);
             }
-            queue(Op::Replace(if iso { With::Iso(path) } else { With::Image(path) }), i);
+            queue(Op::Replace(With::Image(path)), i);
+        }
+        (Act::Iso, Some(Pick::Disk(i))) => {
+            if let Some(d) = disk(i) {
+                make_usb(hwnd, vec![d]);
+            }
+        }
+        (Act::MakeUsb, _) => {
+            let all: Vec<Disk> = disks.into_iter().filter(|d| d.usb && !d.system).collect();
+            if all.is_empty() {
+                return message(hwnd, NO_USB, true);
+            }
+            make_usb(hwnd, all);
+        }
+        (Act::GetIso, _) => {
+            let names = maker::DOWNLOADS.iter().map(|d| d.0.to_string()).collect();
+            if let Some(a) = ask(hwnd, "Get an ISO", "Opens the official download page in your browser.", &[Field::Choice("System", names, 0)], "Open", false) {
+                if let Some(d) = maker::DOWNLOADS.iter().find(|d| d.0 == a[0]) {
+                    explorer(hwnd, d.1.as_ref(), false);
+                }
+            }
+        }
+        (Act::Sums, _) => {
+            let Some(path) = dialog::pick_file(hwnd, ("Disc image", "*.iso;*.img"), None) else { return };
+            text_job("Reading the file", move || maker::checksums(&path));
+        }
+        (Act::Prove, _) => {
+            if !disks.iter().any(|d| d.usb && !d.system) {
+                return message(hwnd, NO_USB, true);
+            }
+            let Some(d) = pick_disk("Test a USB drive", "Fills the whole drive and reads it back, which can take hours.\nEverything on it will be erased.", |d| d.usb && !d.system) else { return };
+            if queue(Op::Prove, d.index) {
+                to_disks();
+            }
         }
         (Act::ToGpt, Some(Pick::Disk(i))) => {
             if ask(hwnd, "Convert to GPT", "Your files are kept. Back up first.\nAfterwards, switch this PC from Legacy or CSM to UEFI in its\nfirmware settings, or Windows will not start.", &[], "Add", true).is_some() {

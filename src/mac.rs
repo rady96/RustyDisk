@@ -149,6 +149,7 @@ pub fn disks() -> io::Result<Vec<Found>> {
         out.push(Found {
             index, model: text(&i, "MediaName"), serial: text(&i, "DiskUUID"), size: number(&i, "Size"), sector: number(&i, "DeviceBlockSize").max(512), vols,
             // If macOS does not say where it runs from, change nothing.
+            usb: value(&i, "Internal") == Some("false"),
             system: system.is_empty() || system.contains(&index),
         });
     }

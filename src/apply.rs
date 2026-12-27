@@ -75,7 +75,7 @@ fn wait_for_volume(disk: u32, at: u64) -> Res<(Disk, Volume)> {
 }
 
 fn mbr_type(fs: &str) -> u8 {
-    if fs == "FAT32" { 0x0C } else { 7 }
+    match fs { "FAT32" => 0x0C, "ext4" => 0x83, _ => 7 }
 }
 
 fn format(d: &Disk, v: &Volume, span: Span, fs: &str, label: &str, quick: bool) -> Res<()> {
@@ -161,6 +161,11 @@ fn change(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
             disk::add_partition(&r.0, *span, mbr_type(fs), label, copy::random_id()).map_err(say(table))?;
             r.refresh();
             drop(r);
+            if fs == "ext4" {
+                // Windows has no use for it, so there is no volume to wait for.
+                let now = snapshot().map_err(say("Could not read the disks"))?.into_iter().find(|n| n.index == d.index).ok_or("That disk is no longer connected.")?;
+                return copy::format_ext4(&now, *span, label, None);
+            }
             let (d, v) = wait_for_volume(d.index, span.start)?;
             if !fs.is_empty() {
                 format(&d, &v, *span, fs, label, true)?;
@@ -189,7 +194,7 @@ fn change(d: &Disk, op: &Op, progress: Progress) -> Res<()> {
         }
         Op::Letter { at, letter } => disk::set_letter(vol(at)?, *letter).map_err(say("Could not change the letter")),
         Op::Active { at } => disk::set_mbr(&raw()?.0, *at, None, true).map_err(say(table)),
-        Op::FormatDisk { .. } | Op::Replace(_) | Op::ToGpt | Op::Tool { .. } => unreachable!("handled before this"),
+        Op::FormatDisk { .. } | Op::Prove | Op::Replace(_) | Op::ToGpt | Op::Tool { .. } => unreachable!("handled before this"),
     }
 }
 

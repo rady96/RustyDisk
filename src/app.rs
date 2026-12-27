@@ -7,6 +7,7 @@ use rustydisk::{
     disk::{self, Disk, FORMATS, OS, Style, can_make, name, snapshot},
     files, glass,
     layout::{MIB, Span, gaps, human},
+    maker,
     ops::{Job as Work, Op, Queue, RESIZABLE, Step, With},
     recover::{self, Deleted},
 };
@@ -23,9 +24,11 @@ use std::{
 
 type Res<T> = Result<T, String>;
 
+const NO_USB: &str = "To use another kind of disk, right click it on the Disks page.";
+
 /// macOS mounts everything again by itself. Linux leaves that to the person.
 const UNMOUNTS: &str = if cfg!(target_os = "macos") { "Everything on the disks involved is unmounted while this runs." } else { "Everything on the disks involved is unmounted first. Open it again in your file manager afterwards." };
-const PAGES: [(&str, &str); 4] = [("Disks", icon::HARD_DRIVE), ("Health", icon::HEARTBEAT), ("Recover", icon::CLOCK_COUNTER_CLOCKWISE), ("Clean up", icon::BROOM)];
+const PAGES: [(&str, &str); 5] = [("Disks", icon::HARD_DRIVE), ("Health", icon::HEARTBEAT), ("Recover", icon::CLOCK_COUNTER_CLOCKWISE), ("Clean up", icon::BROOM), ("Boot", icon::POWER)];
 
 struct Theme {
     back: Color32,
@@ -71,6 +74,7 @@ enum Act {
     Refresh, Apply, Undo, UndoAll, Open, ShowFile, Copy,
     Speed, Surface, Lost, Undelete, BringBack, SaveFiles,
     Space, Large, Duplicates, Junk, Trash, Shred, MoveFolder,
+    MakeUsb, GetIso, Sums, Prove,
 }
 
 #[derive(Clone)]
@@ -135,6 +139,7 @@ enum Field {
     Text(&'static str, String),
     Choice(&'static str, Vec<String>, usize),
     File(&'static str, String, Browse),
+    Check(&'static str, bool),
 }
 
 type Then = Box<dyn FnOnce(&mut App, Vec<String>)>;
@@ -416,11 +421,39 @@ impl App {
                     a.text_job("Backing up", move |m| copy::save_image(&d, &path, &mut |d, t| m.tick(d, t)).map(|_| "The backup was saved.".into()));
                 });
             }
-            (Act::Restore | Act::Iso, Some(Pick::Disk(i))) => {
+            (Act::Iso, Some(Pick::Disk(i))) => {
+                if let Some(d) = get(i) {
+                    self.make_usb(vec![d]);
+                }
+            }
+            (Act::MakeUsb, _) => {
+                let all: Vec<Disk> = disks.into_iter().filter(|d| d.usb && !d.system).collect();
+                if all.is_empty() { self.message("Plug in a USB drive first", NO_USB) } else { self.make_usb(all) }
+            }
+            (Act::GetIso, _) => {
+                let names = maker::DOWNLOADS.iter().map(|d| d.0.to_string()).collect();
+                self.ask("Get an ISO", "Opens the official download page in your browser.", vec![Field::Choice("System", names, 0)], "Open", |a, v| {
+                    if let Some(d) = maker::DOWNLOADS.iter().find(|d| d.0 == v[0]) {
+                        a.open(d.1);
+                    }
+                });
+            }
+            (Act::Sums, _) => self.ask("Check an ISO", "Compare the result with the one on the download page.", vec![Field::File("File", home().display().to_string() + "/", Browse::Open)], "Check", |a, v| {
+                let path = PathBuf::from(&v[0]);
+                a.text_job("Reading the file", move |_| maker::checksums(&path));
+            }),
+            (Act::Prove, _) => {
+                if !disks.iter().any(|d| d.usb && !d.system) {
+                    return self.message("Plug in a USB drive first", NO_USB);
+                }
+                self.pick_disk("Test a USB drive", "Fills the whole drive and reads it back, which can take hours. Everything on it will be erased once you press Apply.", |d| d.usb && !d.system, |a, d| {
+                    a.go(0);
+                    a.add(Op::Prove, d.index);
+                });
+            }
+            (Act::Restore, Some(Pick::Disk(i))) => {
                 let Some(d) = get(i) else { return };
-                let iso = what == Act::Iso;
-                let (title, note) = if iso { ("Write ISO", "Writes a disc image to this disk, for example to install a system from USB.") } else { ("Restore from a file", "Puts a RustyDisk backup back onto this disk.") };
-                self.ask(title, note, vec![Field::File("File", home().display().to_string() + "/", Browse::Open)], "Continue", move |a, v| {
+                self.ask("Restore from a file", "Puts a RustyDisk backup back onto this disk.", vec![Field::File("File", home().display().to_string() + "/", Browse::Open)], "Continue", move |a, v| {
                     let path = PathBuf::from(&v[0]);
                     if !path.is_file() {
                         return a.error("That file does not exist.");
@@ -428,7 +461,7 @@ impl App {
                     if disk::disks_of(&path).contains(&d.index) {
                         return a.error("That file is on the disk you are about to replace.");
                     }
-                    a.add(Op::Replace(if iso { With::Iso(path) } else { With::Image(path) }), i);
+                    a.add(Op::Replace(With::Image(path)), i);
                 });
             }
 
@@ -562,6 +595,38 @@ impl App {
         }
     }
 
+    /// Asks for an ISO, then what to do with it, and queues that for one of `disks`.
+    fn make_usb(&mut self, disks: Vec<Disk>) {
+        self.ask("Make bootable USB", "Pick an ISO file. The next step shows what can be made from it.", vec![Field::File("File", home().display().to_string() + "/", Browse::Open)], "Continue", move |a, v| {
+            let path = PathBuf::from(&v[0]);
+            if !path.is_file() {
+                return a.error("That file does not exist.");
+            }
+            let (iso, more) = match maker::look(&path).and_then(|i| maker::questions(&i).map(|q| (i, q))) { Ok(x) => x, Err(e) => return a.error(e) };
+            let names: Vec<String> = disks.iter().map(|d| format!("{}  {}  {}", name(d.index), d.model, human(d.size))).collect();
+            let mut fields = vec![Field::Choice("Disk", names.clone(), 0)];
+            fields.extend(more.into_iter().map(|f| match f {
+                maker::Field::Text(l, v) => Field::Text(l, v),
+                maker::Field::Choice(l, all, i) => Field::Choice(l, all, i),
+                maker::Field::Check(l, on) => Field::Check(l, on),
+            }));
+            let note = format!("{}\nEverything on the disk will be erased once you press Apply.", path.file_name().unwrap_or_default().to_string_lossy());
+            a.ask("Make bootable USB", note, fields, "Add", move |a, v| {
+                let Some(d) = names.iter().position(|n| *n == v[0]).map(|i| &disks[i]) else { return };
+                if disk::disks_of(&path).contains(&d.index) {
+                    return a.error("That file is on the disk you are about to erase.");
+                }
+                match maker::decide(path, &iso, &v[1..], None) {
+                    Ok(op) => {
+                        a.go(0);
+                        a.add(op, d.index);
+                    }
+                    Err(e) => a.error(e),
+                }
+            });
+        });
+    }
+
     fn go(&mut self, page: usize) {
         self.page = page;
         self.rows.clear();
@@ -642,7 +707,7 @@ fn actions_for(pick: Option<Pick>, disks: &[Disk]) -> (String, Vec<(&'static str
             }
             v.extend([
                 ("Clone to another disk", icon::COPY, Act::Clone), ("Back up to a file", icon::FLOPPY_DISK, Act::Backup), ("Restore from a file", icon::CLOCK_COUNTER_CLOCKWISE, Act::Restore),
-                ("Write ISO", icon::DISC, Act::Iso), ("Format disk", icon::BROOM, Act::FormatDisk), ("Erase", icon::TRASH, Act::Erase), ("Wipe zero", icon::ERASER, Act::Wipe),
+                ("Make bootable", icon::USB, Act::Iso), ("Format disk", icon::BROOM, Act::FormatDisk), ("Erase", icon::TRASH, Act::Erase), ("Wipe zero", icon::ERASER, Act::Wipe),
             ]);
             (format!("{}  {}", name(i), d.model), v)
         }
@@ -717,6 +782,10 @@ fn tools(page: usize) -> (&'static str, &'static [Tool]) {
         ]),
         2 => ("Stop using a drive as soon as you notice something is missing. Save recovered files to a different one.", &[
             ("Find lost partitions", "Searches a disk's unallocated space", icon::MAGNIFYING_GLASS, Act::Lost), ("Find deleted files", "Searches an NTFS drive", icon::FILE_DASHED, Act::Undelete),
+        ]),
+        4 => ("Make USB drives that a PC can start from.", &[
+            ("Make bootable USB", "From a Windows or Linux ISO file", icon::USB, Act::MakeUsb), ("Get an ISO", "Official Windows and Linux downloads", icon::DOWNLOAD_SIMPLE, Act::GetIso),
+            ("Check an ISO", "Its MD5, SHA-1, SHA-256 and SHA-512", icon::FINGERPRINT, Act::Sums), ("Test a USB drive", "Finds bad spots and fake sizes", icon::PULSE, Act::Prove),
         ]),
         _ => ("See what takes up space. Deleted files go to the Trash, except when shredded.", &[
             ("Space by folder", "What takes up the most room", icon::CHART_PIE_SLICE, Act::Space), ("Largest files", "The 200 biggest in a folder", icon::SORT_DESCENDING, Act::Large),
@@ -1022,6 +1091,9 @@ impl App {
             ui.add_space(10.0);
             for (n, f) in ask.fields.iter_mut().enumerate() {
                 match f {
+                    Field::Check(label, on) => {
+                        ui.checkbox(on, *label);
+                    }
                     Field::Text(label, value) => {
                         let l = ui.label(*label);
                         let r = ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY).margin(vec2(8.0, 7.0))).labelled_by(l.id);
@@ -1070,7 +1142,7 @@ impl App {
             go |= !ask.danger && !ask.fields.is_empty() && ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(Key::Enter));
         });
         if go {
-            let values = ask.fields.into_iter().map(|f| match f { Field::Text(_, v) | Field::File(_, v, _) => v, Field::Choice(_, all, i) => all.get(i).cloned().unwrap_or_default() }).collect();
+            let values = ask.fields.into_iter().map(|f| match f { Field::Text(_, v) | Field::File(_, v, _) => v, Field::Choice(_, all, i) => all.get(i).cloned().unwrap_or_default(), Field::Check(_, on) => if on { "1".into() } else { String::new() } }).collect();
             if let Some((_, then)) = ask.ok {
                 then(self, values);
             }
