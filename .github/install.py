@@ -27,9 +27,10 @@ def drive(v, seconds, goal, rules):
     start = time.time(); end, last, noted = start + seconds, None, 0
     while time.time() < end:
         if v.p.poll() is not None: raise SystemExit(f"{v.stopped()} while installing or starting Windows")
-        t = v.text().lower()
-        # The key wakes a screen that was turned off.
-        if time.time() - noted > 180: noted = time.time(); v.shot("so-far"); v.key("shift"); print(f"{v.name}, {int(noted - start)} s:", " ".join(t.split())[:100], flush=True)
+        # On a small screen the questions take two lines.
+        t = " ".join(v.text().lower().split())
+        # The key wakes a screen that was turned off, and the button goes on from a page that could not be read.
+        if time.time() - noted > 180: noted = time.time(); v.shot("so-far"); v.key("shift"); main_button(v); print(f"{v.name}, {int(noted - start)} s:", t[:100], flush=True)
         if any(g in t for g in goal) and not any(r[0] in t for r in rules):
             v.shot("goal"); return
         for words, answer in rules:
@@ -59,7 +60,7 @@ SETUP = [
 ]
 OOBE = [
     ("right country or region", lambda v: click(v, "Yes") or v.key("ret")), ("right keyboard layout", lambda v: click(v, "Yes") or v.key("ret")),
-    ("second keyboard layout", lambda v: click(v, "Skip")), ("connect you to a network", lambda v: click(v, "I don't have internet", "don't have internet")),
+    ("second keyboard layout", main_button), ("connect you to a network", lambda v: click(v, "I don't have internet", "don't have internet")),
     ("name your", lambda v: click(v, "Skip for now", "Skip")), ("continue with limited setup", lambda v: click(v, "Continue with limited setup")),
     ("review the license", main_button), ("choose privacy settings", main_button),
     # The older pages, which Windows sometimes shows instead.
