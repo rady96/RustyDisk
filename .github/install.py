@@ -67,8 +67,11 @@ def install(uefi=True):
     # Some of GitHub's machines freeze in the middle, whatever runs on them, so there is a second chance.
     for chance in (1, 2):
         # No TPM, no Secure Boot: Windows 11 refuses such a PC unless the options on the drive work.
-        v = VM([usb, disk("c", 34)], uefi=uefi, name=f"install-{chance}", first=1, memory=6144)
-        try: drive(v, 2700, DESKTOP, SETUP + OOBE); break
+        v = VM([usb, disk("c", 34)], uefi=uefi, name=f"install-{chance}", first=int(uefi), memory=6144)
+        try:
+            # An old PC does not go on to the USB drive when the disk is still empty, so it is picked for the first start only.
+            if not uefi: v.see(300, "select language"); v.start_from(1)
+            drive(v, 2700, DESKTOP, SETUP + OOBE); break
         except SystemExit:
             if chance == 2: raise
             traceback.print_exc()
@@ -176,8 +179,15 @@ def change():
     v.see(400, *DESKTOP); v.stop()
 
 def portable():
-    v = VM(["/mnt/portable.img"], name="portable-uefi")
-    try: drive(v, 3600, DESKTOP, OOBE); time.sleep(20); off(v)
+    try:
+        # The machines freeze here too, so it may be turned off and on once, as a person would do.
+        for chance in (1, 2):
+            v = VM(["/mnt/portable.img"], name=f"portable-uefi-{chance}")
+            try: drive(v, 1800, DESKTOP, OOBE); break
+            except SystemExit:
+                if chance == 2: raise
+                traceback.print_exc()
+        time.sleep(20); off(v)
     except SystemExit:
         # What Windows itself wrote down about its first start.
         v.stop(); dev = sh("sudo losetup -rfP --show /mnt/portable.img")

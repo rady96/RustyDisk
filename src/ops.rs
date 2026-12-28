@@ -345,6 +345,10 @@ pub fn preview(d: &mut Disk, op: &Op) -> Res<()> {
             if !d.system || d.style != Style::Mbr {
                 return Err("This is for MBR disks that run Windows. This disk does not need it.".into());
             }
+            // UEFI would go on starting the old files there, which no longer find Windows.
+            if d.parts.iter().any(|p| p.active && p.vol.as_ref().is_some_and(|v| v.fs.starts_with("FAT"))) {
+                return Err("Windows on this disk starts from a FAT32 partition, as on portable drives. It would not start any more after this, and new PCs can usually start it as it is.".into());
+            }
             d.style = Style::Gpt;
         }
         Op::Tool { at, job } => {
@@ -533,6 +537,20 @@ mod tests {
             assert!(q.add(&now, step(op)).is_err(), "nothing can be planned on a disk that is not there yet");
         }
         q.add(&now, step(Op::Erase)).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn converts_only_a_windows_that_starts_afterwards() {
+        let old = |fs: &str| {
+            let mut d = disk(true);
+            (d.style, d.parts[0].active) = (Style::Mbr, true);
+            d.parts[0].vol = Some(crate::model::Volume { path: String::new(), mounts: vec![], label: String::new(), fs: fs.into(), total: 100 * MIB, free: 50 * MIB, extents: vec![] });
+            d
+        };
+        assert!(preview(&mut old("NTFS"), &Op::ToGpt).is_ok());
+        assert!(preview(&mut old("FAT32"), &Op::ToGpt).unwrap_err().contains("portable"));
+        assert!(preview(&mut disk(true), &Op::ToGpt).is_err(), "it is GPT already");
     }
 
     #[test]

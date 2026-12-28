@@ -67,12 +67,17 @@ fn bitlocker() {
     vdisk::detach(&path).unwrap();
 }
 
-/// The machine must have started the old way. Afterwards it has to start the new way.
+/// The machine must have started the old way. Afterwards it has to start the new way. A portable Windows already does,
+/// and must be left as it is.
 #[test]
 #[ignore = "needs the test machine"]
 fn to_gpt() {
     let d = machine().into_iter().find(|d| d.system).unwrap();
     assert_eq!(d.style, Style::Mbr);
+    if d.parts.iter().any(|p| p.vol.as_ref().is_some_and(|v| v.label == "START")) {
+        println!("refused: {}", Queue::default().add(&snapshot().unwrap(), Step { disk: d.index, op: Op::ToGpt }).unwrap_err());
+        return;
+    }
     apply(d.index, Op::ToGpt);
     assert_eq!(machine().into_iter().find(|d| d.system).unwrap().style, Style::Gpt);
 }

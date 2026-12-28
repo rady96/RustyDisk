@@ -25,7 +25,7 @@ class VM:
         for i, d in enumerate(disks):
             order = 1 if i == first else i + 2
             a += ["-drive", f"if=none,id=d{i},format={'qcow2' if d.endswith('qcow2') else 'raw'},file={d},cache=unsafe,snapshot={'on' if snapshot else 'off'}"]
-            a += ["-device", f"usb-storage,drive=d{i},removable=on,bootindex={order}" if i == usb else f"ide-hd,drive=d{i},bus=ide.{i},bootindex={order}"]
+            a += ["-device", f"usb-storage,drive=d{i},removable=on,id=disk{i},bootindex={order}" if i == usb else f"ide-hd,drive=d{i},id=disk{i},bus=ide.{i},bootindex={order}"]
         # One that a failed stage left running still holds its disks.
         if VM.last and VM.last.poll() is None: VM.last.kill(); VM.last.wait()
         self.p = VM.last = subprocess.Popen(a + list(extra))
@@ -42,6 +42,10 @@ class VM:
             r = json.loads(self.f.readline())
             if "return" in r: return r["return"]
             if "error" in r: raise RuntimeError(r["error"])
+
+    def start_from(self, disk):
+        """The next start is from this disk."""
+        self.do("qom-set", path=f"/machine/peripheral/disk{disk}", property="bootindex", value=0)
 
     def shot(self, tag):
         os.makedirs("pictures", exist_ok=True)
