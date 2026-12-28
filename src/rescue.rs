@@ -8,9 +8,10 @@ use crate::{
 };
 use std::{
     fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
+use windows_sys::Win32::Foundation::ERROR_UNRECOGNIZED_VOLUME;
 
 pub const LABEL: &str = "RUSTYDISK";
 pub const SMALLEST: u64 = 1000 * MIB;
@@ -118,12 +119,13 @@ pub fn usb(disks: &[Disk]) -> Option<(u32, PathBuf)> {
 
 /// Whether the Windows on this drive is asleep. Changing its disks then would destroy data when it wakes up,
 /// because it still remembers the old contents. Fast Startup does this on every normal shutdown.
-pub fn asleep(root: &Path) -> bool {
+pub fn asleep(root: &Path) -> io::Result<bool> {
     let mut mark = [0u8; 4];
     match fs::File::open(root.join("hiberfil.sys")).and_then(|mut f| f.read_exact(&mut mark)) {
-        Ok(()) => mark.eq_ignore_ascii_case(b"HIBR"),
-        // An empty or missing file is fine. One that cannot be read might not be.
-        Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof),
+        Ok(()) => Ok(mark.eq_ignore_ascii_case(b"HIBR")),
+        // An empty or missing file is fine, and so is a partition that Windows cannot read, as those of Linux.
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) || e.raw_os_error() == Some(ERROR_UNRECOGNIZED_VOLUME as i32) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -136,10 +138,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustydisk-asleep-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let work = Work(dir.clone());
-        assert!(!asleep(&dir));
+        assert!(!asleep(&dir).unwrap());
         for (text, expected) in [("HIBR....", true), ("hibr....", true), ("RSTR....", false), ("\0\0\0\0\0", false), ("", false)] {
             fs::write(dir.join("hiberfil.sys"), text).unwrap();
-            assert_eq!(asleep(&dir), expected, "{text:?}");
+            assert_eq!(asleep(&dir).unwrap(), expected, "{text:?}");
         }
         drop(work);
         assert!(!dir.exists());

@@ -2,7 +2,8 @@
 import json, os, re, socket, subprocess, sys, time
 
 # Windows would start its own virtualization inside this one, which is very slow.
-CPU = "host,vmx=off,svm=off"
+# The hv ones are what QEMU advises for Windows: without them it restarts or hangs on a busy machine.
+CPU = "host,vmx=off,svm=off,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"
 
 class VM:
     last = None
@@ -93,7 +94,8 @@ class VM:
         found = []
         def test():
             t = self.text().lower()
-            found[:] = [w for w in words if w.lower() in t]
+            # Small spaces between words are often missed.
+            found[:] = [w for w in words if w.lower().replace(" ", "") in t.replace(" ", "")]
             return bool(found)
         if not self.wait(seconds, test, " or ".join(words)): raise SystemExit(f"{self.name}: never saw {words}. The screen says:\n{self.text()}")
         print(f"{self.name}: saw {found[0]!r}", flush=True)

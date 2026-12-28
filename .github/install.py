@@ -137,7 +137,7 @@ def apply(v):
         elif any(w in t for w in ("apply these changes", "when finished", "files are kept")): v.shot("apply"); v.key("ret"); break
     else: v.shot("not-asked"); raise SystemExit(f"{v.name}: nothing asked to apply. The screen says:\n{v.text()}")
     time.sleep(3); v.shot("working")
-    v.see(900, "All changes were made")
+    if v.see(900, "All changes were made", "finished changes were removed") != "All changes were made": raise SystemExit(f"{v.name}: it refused or failed. The screen says:\n{v.text()}")
 
 def installer():
     v = VM(["/mnt/installer.img"], name="made-installer", snapshot=True)
@@ -156,7 +156,17 @@ def rescue():
     assert click(v, "Boot"); time.sleep(2); assert click(v, "Repair startup files")
     v.see(20, "Pick the drive Windows is on"); v.key("c"); time.sleep(1); v.shot("drive"); v.key("ret")
     apply(v); v.key("ret"); time.sleep(20); v.stop() # until everything is really on the disk
-    v = VM(["/mnt/c.img"], name="repaired", usb=False)
+    v = VM(["/mnt/c.img"], name="repaired", usb=False, snapshot=True)
+    v.see(400, *DESKTOP); v.stop()
+
+def change():
+    """The drive of Windows is made smaller from the rescue USB, and Windows still starts."""
+    v = VM(["/mnt/rescue.img", "/mnt/c.img"], name="change")
+    v.see(300, "Pick a disk or partition"); time.sleep(3)
+    assert click(v, "33.1 GB"); time.sleep(2); assert click(v, "Resize")
+    v.see(20, "New size"); v.key("ctrl", "a"); v.type("33000"); v.shot("size"); v.key("ret")
+    apply(v); v.key("ret"); time.sleep(20); v.stop()
+    v = VM(["/mnt/c.img"], name="changed", usb=False)
     v.see(400, *DESKTOP); v.stop()
 
 def portable():
@@ -183,6 +193,6 @@ def to_gpt():
 
 if stage(install) and stage(tools):
     stage(inside)
-    stage(installer); stage(rescue)
+    stage(installer); stage(rescue); stage(change)
     if stage(portable): stage(to_gpt)
 sys.exit(f"failed: {failed}" if failed else 0)

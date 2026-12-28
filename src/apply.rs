@@ -13,8 +13,14 @@ use std::{path::PathBuf, process::Command};
 pub fn ready(disks: &[Disk], steps: &[Step]) -> Res<()> {
     // A Windows that cannot start cannot be woken up either. The repair only reads its drive, and writes to the startup partition.
     let repair = steps.iter().all(|s| matches!(s.op, Op::Tool { job: Job::RepairBoot, .. }));
-    if tools::in_rescue() && !repair && disks.iter().flat_map(|d| &d.parts).filter_map(|p| p.vol.as_ref()).any(|v| rescue::asleep(v.path.as_ref())) {
-        return Err("Windows on this PC is asleep, not shut down, so changing its disks now could destroy files.\nStart Windows, choose Restart (not Shut down), and start from the rescue USB again. If Windows cannot start, apply only Repair startup files first. Nothing was changed.".into());
+    if !tools::in_rescue() || repair {
+        return Ok(());
+    }
+    for v in disks.iter().flat_map(|d| &d.parts).filter_map(|p| p.vol.as_ref()) {
+        let name = v.mounts.first().unwrap_or(&v.path);
+        if rescue::asleep(v.path.as_ref()).map_err(|e| format!("Could not see whether a Windows on {name} is asleep, so nothing was changed. {e}"))? {
+            return Err("Windows on this PC is asleep, not shut down, so changing its disks now could destroy files.\nStart Windows, choose Restart (not Shut down), and start from the rescue USB again. If Windows cannot start, apply only Repair startup files first. Nothing was changed.".into());
+        }
     }
     Ok(())
 }

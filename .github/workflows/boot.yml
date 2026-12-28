@@ -75,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        try: [1, 2] # some of GitHub's machines are too slow for this
+        try: [1, 2, 3] # some of GitHub's machines are too slow for this
     name: install Windows, then test in it, ${{ matrix.try }}
     needs: programs
     runs-on: ubuntu-latest
