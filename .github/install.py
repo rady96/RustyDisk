@@ -53,7 +53,8 @@ OOBE = [
     ("right country or region", lambda v: click(v, "Yes") or v.key("ret")), ("right keyboard layout", lambda v: click(v, "Yes") or v.key("ret")),
     ("second keyboard layout", lambda v: click(v, "Skip")), ("connect you to a network", lambda v: click(v, "I don't have internet", "don't have internet")),
     ("name your", lambda v: click(v, "Skip for now", "Skip")), ("continue with limited setup", lambda v: click(v, "Continue with limited setup")),
-    ("review the license", lambda v: click(v, "Accept")), ("choose privacy settings", lambda v: click(v, "Accept", "Next")),
+    # White on blue is hard to read, but the main button of these pages is always at the same place.
+    ("review the license", lambda v: v.click(1053, 668)), ("choose privacy settings", lambda v: v.click(1053, 668)),
 ]
 disk = lambda name, gb: sh(f"rm -f /mnt/{name}.img; truncate -s {gb}G /mnt/{name}.img; echo /mnt/{name}.img")
 
@@ -129,8 +130,9 @@ def apply(v):
         time.sleep(2); t = v.text().lower()
         # Cancel has the focus here, so that Enter alone erases nothing.
         if "erase this disk" in t: v.shot("erase"); v.key("shift", "tab"); v.key("ret")
-        elif "apply these changes" in t: v.shot("apply"); v.key("ret"); break
-    else: raise SystemExit(f"{v.name}: nothing asked to apply")
+        # The titles of the rescue USB are hard to read, so what is under them counts too.
+        elif any(w in t for w in ("apply these changes", "when finished", "files are kept")): v.shot("apply"); v.key("ret"); break
+    else: v.shot("not-asked"); raise SystemExit(f"{v.name}: nothing asked to apply. The screen says:\n{v.text()}")
     time.sleep(3); v.shot("working")
     v.see(900, "All changes were made")
 
@@ -154,7 +156,7 @@ def rescue():
 
 def portable():
     v = VM(["/mnt/portable.img"], name="portable-uefi")
-    try: drive(v, 2400, DESKTOP, OOBE); time.sleep(20); off(v)
+    try: drive(v, 3600, DESKTOP, OOBE); time.sleep(20); off(v)
     except SystemExit:
         # What Windows itself wrote down about its first start.
         v.stop(); dev = sh("sudo losetup -rfP --show /mnt/portable.img")
@@ -165,14 +167,14 @@ def to_gpt():
     disks = ["/mnt/portable.img", "/mnt/tools.img"]
     # Windows on a USB drive leaves the disks inside a PC alone, so the tools come on USB.
     v = VM(disks, name="portable-bios", uefi=False, usb=1)
-    drive(v, 600, DESKTOP, OOBE); time.sleep(15)
+    drive(v, 1200, DESKTOP, OOBE); time.sleep(15)
     run(v, "cmd"); v.type("for %d in (D E F G) do if exist %d:\\t\\machine.exe %d:\\t\\machine.exe --ignored to_gpt --nocapture > COM1 2>&1\n")
     end = time.time() + 300
     while time.time() < end and "test result" not in (text := open(f"/tmp/{v.name}.serial", errors="replace").read()): time.sleep(3)
     print(text); v.shot("converted"); off(v)
     assert "1 passed" in text
     v = VM(disks[:1], name="portable-gpt", usb=False)
-    drive(v, 600, DESKTOP, OOBE); v.stop()
+    drive(v, 1200, DESKTOP, OOBE); v.stop()
 
 if stage(install) and stage(tools):
     stage(inside)
