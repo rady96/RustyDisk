@@ -163,12 +163,12 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let work = Work(dir.clone());
         // The permissions that Windows gives this file: everyone may delete it, nobody may read it.
-        // This comes first, because from then on this process reads everything.
         let file = dir.join("hiberfil.sys");
         fs::write(&file, "HIBR").unwrap();
         tool("icacls.exe", &[&file.display().to_string(), "/inheritance:r", "/grant:r", "*S-1-1-0:(DE)"], "", 0).unwrap();
-        assert!(fs::read(&file).is_err());
         let admin = unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0;
+        // GitHub's administrator reads it anyway. The real case is tested in the virtual machines.
+        assert!(admin || fs::read(&file).is_err());
         assert_eq!(asleep(&dir).ok(), admin.then_some(true));
         fs::remove_file(&file).unwrap();
         assert!(!asleep(&dir).unwrap());
