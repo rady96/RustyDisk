@@ -86,8 +86,8 @@ class VM:
         return self.read(self.pixels())
 
     def read(self, p):
-        # The taskbar is also read by itself: a busy wallpaper hides the words on it.
-        return "\n".join(self.ocr(part) for part in (p, p.crop((0, p.height - 48, p.width, p.height))))
+        # The taskbar is also read by itself: a busy wallpaper hides the words on it. Blue titles are clear in red only.
+        return "\n".join(self.ocr(part) for part in (p, p.crop((0, p.height - 48, p.width, p.height)), p.getchannel("R")))
 
     def ocr(self, p):
         p.resize((p.width * 2, p.height * 2)).save(f"/tmp/{self.name}-read.png")

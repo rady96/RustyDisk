@@ -41,6 +41,12 @@ def drive(v, seconds, goal, rules):
     v.shot("gave-up")
     raise SystemExit(f"{v.name}: gave up. The screen says:\n{v.text()}")
 
+def main_button(v):
+    """White on blue is hard to read, but the main button of these pages is the only thing this blue at the bottom."""
+    p = v.pixels()
+    blue = [(x, y) for y in range(p.height // 2, p.height, 2) for x in range(p.width // 2, p.width, 2) if all(abs(a - b) < 9 for a, b in zip(p.getpixel((x, y)), (0, 103, 192)))]
+    if len(blue) > 300: v.click(*(sorted(n)[len(n) // 2] for n in zip(*blue)))
+
 def next_(v):
     if not click(v, "Next"): v.key("alt", "n")
 
@@ -55,8 +61,7 @@ OOBE = [
     ("right country or region", lambda v: click(v, "Yes") or v.key("ret")), ("right keyboard layout", lambda v: click(v, "Yes") or v.key("ret")),
     ("second keyboard layout", lambda v: click(v, "Skip")), ("connect you to a network", lambda v: click(v, "I don't have internet", "don't have internet")),
     ("name your", lambda v: click(v, "Skip for now", "Skip")), ("continue with limited setup", lambda v: click(v, "Continue with limited setup")),
-    # White on blue is hard to read, but the main button of these pages is always at the same place.
-    ("review the license", lambda v: v.click(1053, 668)), ("choose privacy settings", lambda v: v.click(1053, 668)),
+    ("review the license", main_button), ("choose privacy settings", main_button),
     # The older pages, which Windows sometimes shows instead.
     ("home country", next_), ("legal stuff", lambda v: click(v, "Accept")),
 ]

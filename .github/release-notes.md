@@ -14,6 +14,8 @@ Make bootable USBs from Windows and Linux ISOs, choose between five designs, and
 **Better**
 - Reading the disks no longer blocks the window.
 - Converting a drive, and resizing on a Mac, try again when the system is briefly using the drive.
+- The rescue USB no longer takes every Windows with a sleep file for a sleeping one, and **Repair startup files** also works while Windows is asleep.
+- Converting the Windows disk to GPT is refused for a portable Windows, which would not start any more.
 - Junk files are listed largest first.
 - The whole window fits on small screens.
 
