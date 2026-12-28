@@ -1,5 +1,6 @@
 """Installs Windows in a virtual machine from a drive that RustyDisk made, tests RustyDisk inside it, and starts what it
-made there. Only for GitHub's own machines. The folder t holds the Windows programs."""
+made there. With "old", on a PC that starts the old way. Only for GitHub's own machines. The folder t holds the Windows
+programs."""
 import os, sys, time, traceback
 sys.path.insert(0, os.path.dirname(__file__))
 from vm import VM
@@ -61,11 +62,16 @@ OOBE = [
 ]
 disk = lambda name, gb: sh(f"rm -f /mnt/{name}.img; truncate -s {gb}G /mnt/{name}.img; echo /mnt/{name}.img")
 
-def install():
+def install(uefi=True):
     usb = make("usb", 10, "/mnt/windows.iso", "0=Windows installer", "3=Ana", "7=1")
-    # No TPM, no Secure Boot: Windows 11 refuses such a PC unless the options on the drive work.
-    v = VM([usb, disk("c", 34)], name="install", first=1, memory=6144)
-    drive(v, 3600, DESKTOP, SETUP + OOBE)
+    # Some of GitHub's machines freeze in the middle, whatever runs on them, so there is a second chance.
+    for chance in (1, 2):
+        # No TPM, no Secure Boot: Windows 11 refuses such a PC unless the options on the drive work.
+        v = VM([usb, disk("c", 34)], uefi=uefi, name=f"install-{chance}", first=1, memory=6144)
+        try: drive(v, 2700, DESKTOP, SETUP + OOBE); break
+        except SystemExit:
+            if chance == 2: raise
+            traceback.print_exc()
     time.sleep(20); off(v)
     sh(f"sudo rm -f {usb}")
 
@@ -178,21 +184,23 @@ def portable():
         sh(f"mkdir -p /tmp/to; sudo mount -o ro {dev}p2 /tmp/to; cd /tmp/to/Windows/Panther; sudo ls -lt . UnattendGC; sudo tail -n 60 setupact.log setuperr.log UnattendGC/setupact.log UnattendGC/setuperr.log | cut -c1-220; cd /; sudo umount /tmp/to")
         raise
 
-def to_gpt():
-    disks = ["/mnt/portable.img", "/mnt/tools.img"]
+def to_gpt(name):
+    disks = [f"/mnt/{name}.img", "/mnt/tools.img"]
     # Windows on a USB drive leaves the disks inside a PC alone, so the tools come on USB.
-    v = VM(disks, name="portable-bios", uefi=False, usb=1)
+    v = VM(disks, name=f"{name}-bios", uefi=False, usb=1)
     drive(v, 1200, DESKTOP, OOBE); time.sleep(15)
     run(v, "cmd"); v.type("for %d in (D E F G) do if exist %d:\\t\\machine.exe %d:\\t\\machine.exe --ignored to_gpt --nocapture > COM1 2>&1\n")
     end = time.time() + 300
     while time.time() < end and "test result" not in (text := open(f"/tmp/{v.name}.serial", errors="replace").read()): time.sleep(3)
     print(text); v.shot("converted"); off(v)
     assert "1 passed" in text
-    v = VM(disks[:1], name="portable-gpt", usb=False)
+    v = VM(disks[:1], name=f"{name}-gpt", usb=False)
     drive(v, 1200, DESKTOP, OOBE); v.stop()
 
-if stage(install) and stage(tools):
+if "old" in sys.argv:
+    if stage(install, False) and stage(tools): stage(to_gpt, "c")
+elif stage(install) and stage(tools):
     stage(inside)
     stage(installer); stage(rescue); stage(change)
-    if stage(portable): stage(to_gpt)
+    if stage(portable): stage(to_gpt, "portable")
 sys.exit(f"failed: {failed}" if failed else 0)

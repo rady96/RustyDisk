@@ -75,8 +75,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        try: [1, 2, 3] # some of GitHub's machines are too slow for this
-    name: install Windows, then test in it, ${{ matrix.try }}
+        try: [1, 2] # some of GitHub's machines are too slow for this
+        pc: [new, old]
+    name: install Windows on a ${{ matrix.pc }} PC, ${{ matrix.try }}
     needs: programs
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -95,10 +96,10 @@ jobs:
           curl -fsSL --retry 3 -o /mnt/windows.iso 'https://go.microsoft.com/fwlink/?linkid=2334167&clcid=0x409&culture=en-us&country=us'
           wait; tail -2 /tmp/apt.log
       - run: rustup update stable --no-self-update && rustup default stable && cargo build --release --locked --example usb
-      - run: python3 .github/install.py
+      - run: python3 .github/install.py ${{ matrix.pc }}
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pictures-install-${{ matrix.try }}
+          name: pictures-install-${{ matrix.pc }}-${{ matrix.try }}
           path: pictures/
           retention-days: 7

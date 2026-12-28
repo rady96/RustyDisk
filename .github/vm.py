@@ -1,5 +1,5 @@
 """Starts a disk image in a virtual machine, looks at the screen and uses the mouse and keyboard. For tests."""
-import json, os, re, socket, subprocess, sys, time
+import json, os, re, shutil, socket, subprocess, sys, time
 
 # Windows would start its own virtualization inside this one, which is very slow.
 # The hv ones are what QEMU advises for Windows: without them it restarts or hangs on a busy machine.
@@ -144,6 +144,7 @@ class VM:
 
     def stopped(self):
         """Why it stopped by itself: what QEMU still said, or whether Linux ended it."""
+        os.makedirs("pictures", exist_ok=True); shutil.copy(f"/tmp/{self.name}.png", f"pictures/{self.name}-last.png")
         kernel = subprocess.run("sudo dmesg | tail -n 15", shell=True, capture_output=True, text=True).stdout
         return f"{self.name}: the machine stopped with code {self.p.returncode}. It said:\n{self.f.read()[-1500:]}\n{kernel}\nThat was"
 
