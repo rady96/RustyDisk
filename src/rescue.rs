@@ -162,18 +162,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustydisk-asleep-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let work = Work(dir.clone());
-        assert!(!asleep(&dir).unwrap());
-        for (text, expected) in [("HIBR....", true), ("hibr....", true), ("RSTR....", false), ("\0\0\0\0\0", false), ("", false)] {
-            fs::write(dir.join("hiberfil.sys"), text).unwrap();
-            assert_eq!(asleep(&dir).unwrap(), expected, "{text:?}");
-        }
         // The permissions that Windows gives this file: everyone may delete it, nobody may read it.
+        // This comes first, because from then on this process reads everything.
         let file = dir.join("hiberfil.sys");
         fs::write(&file, "HIBR").unwrap();
         tool("icacls.exe", &[&file.display().to_string(), "/inheritance:r", "/grant:r", "*S-1-1-0:(DE)"], "", 0).unwrap();
         assert!(fs::read(&file).is_err());
         let admin = unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0;
         assert_eq!(asleep(&dir).ok(), admin.then_some(true));
+        fs::remove_file(&file).unwrap();
+        assert!(!asleep(&dir).unwrap());
+        for (text, expected) in [("HIBR....", true), ("hibr....", true), ("RSTR....", false), ("\0\0\0\0\0", false), ("", false)] {
+            fs::write(dir.join("hiberfil.sys"), text).unwrap();
+            assert_eq!(asleep(&dir).unwrap(), expected, "{text:?}");
+        }
         drop(work);
         assert!(!dir.exists());
     }
