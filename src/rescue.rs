@@ -9,9 +9,15 @@ use crate::{
 use std::{
     fs,
     io::{self, Read},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
-use windows_sys::Win32::Foundation::ERROR_UNRECOGNIZED_VOLUME;
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_UNRECOGNIZED_VOLUME, LUID},
+    Security::{AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
+    Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
+};
 
 pub const LABEL: &str = "RUSTYDISK";
 pub const SMALLEST: u64 = 1000 * MIB;
@@ -117,11 +123,29 @@ pub fn usb(disks: &[Disk]) -> Option<(u32, PathBuf)> {
         .filter(|(_, v)| v.label == LABEL).map(|(i, v)| (i, PathBuf::from(&v.path))).find(|(_, p)| p.join(r"sources\boot.wim").exists())
 }
 
+/// Lets this program read files that their permissions keep from everyone, as backup programs do. Needs an administrator.
+fn read_everything() {
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) == 0 {
+            return;
+        }
+        let mut id = LUID::default();
+        if LookupPrivilegeValueW(std::ptr::null(), SE_BACKUP_NAME, &mut id) != 0 {
+            let new = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: id, Attributes: SE_PRIVILEGE_ENABLED }] };
+            AdjustTokenPrivileges(token, 0, &new, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        CloseHandle(token);
+    }
+}
+
 /// Whether the Windows on this drive is asleep. Changing its disks then would destroy data when it wakes up,
 /// because it still remembers the old contents. Fast Startup does this on every normal shutdown.
 pub fn asleep(root: &Path) -> io::Result<bool> {
     let mut mark = [0u8; 4];
-    match fs::File::open(root.join("hiberfil.sys")).and_then(|mut f| f.read_exact(&mut mark)) {
+    // Windows lets nobody read this file, not even itself.
+    read_everything();
+    match fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(root.join("hiberfil.sys")).and_then(|mut f| f.read_exact(&mut mark)) {
         Ok(()) => Ok(mark.eq_ignore_ascii_case(b"HIBR")),
         // An empty or missing file is fine, and so is a partition that Windows cannot read, as those of Linux.
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) || e.raw_os_error() == Some(ERROR_UNRECOGNIZED_VOLUME as i32) => Ok(false),
@@ -143,6 +167,13 @@ mod tests {
             fs::write(dir.join("hiberfil.sys"), text).unwrap();
             assert_eq!(asleep(&dir).unwrap(), expected, "{text:?}");
         }
+        // The permissions that Windows gives this file: everyone may delete it, nobody may read it.
+        let file = dir.join("hiberfil.sys");
+        fs::write(&file, "HIBR").unwrap();
+        tool("icacls.exe", &[&file.display().to_string(), "/inheritance:r", "/grant:r", "*S-1-1-0:(DE)"], "", 0).unwrap();
+        assert!(fs::read(&file).is_err());
+        let admin = unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0;
+        assert_eq!(asleep(&dir).ok(), admin.then_some(true));
         drop(work);
         assert!(!dir.exists());
     }
