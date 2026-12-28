@@ -60,9 +60,8 @@ xdotool key --delay 150 shift+Tab shift+Tab shift+Tab shift+Tab shift+Tab Return
 click 560 112; shot picked
 xdotool mousemove 560 112 click 3; shot menu; xdotool key Escape
 # Add a partition the way a person would, then check that it is really there.
-lsblk -do NAME,TYPE,SIZE,RO
-row=$((125 + 98 * (2 + $(lsblk -dno TYPE | grep -c disk)))) # the buttons are below the last disk
-click 966 112; sleep 2; click 260 $row; shot flow-1-new
+row=$((125 + 98 * (2 + $(lsblk -dno NAME,TYPE | grep -v ^zram | grep -c disk)))) # the buttons are below the last disk; the app leaves out memory
+click 966 112; click 260 $row; shot flow-1-new
 xdotool key Return; shot flow-2-added
 click 1000 575; shot flow-3-confirm
 xdotool key shift+Tab; xdotool key Return; sleep 6; shot flow-4-done
