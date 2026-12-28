@@ -134,11 +134,16 @@ class VM:
     def wait(self, seconds, test, what):
         end = time.time() + seconds
         while time.time() < end:
-            if self.p.poll() is not None: raise SystemExit(f"{self.name}: the machine stopped while waiting for {what}")
+            if self.p.poll() is not None: raise SystemExit(f"{self.stopped()} while waiting for {what}")
             if test(): return True
             time.sleep(2)
         self.shot("gave-up")
         return False
+
+    def stopped(self):
+        """Why it stopped by itself: what QEMU still said, or whether Linux ended it."""
+        kernel = subprocess.run("sudo dmesg | tail -n 15", shell=True, capture_output=True, text=True).stdout
+        return f"{self.name}: the machine stopped with code {self.p.returncode}. It said:\n{self.f.read()[-1500:]}\n{kernel}\nThat was"
 
     def stop(self):
         self.p.kill(); self.p.wait()

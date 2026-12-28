@@ -25,9 +25,10 @@ def drive(v, seconds, goal, rules):
     """Answers each known screen until the goal is there."""
     start = time.time(); end, last, noted = start + seconds, None, 0
     while time.time() < end:
-        if v.p.poll() is not None: raise SystemExit(f"{v.name}: the machine stopped")
+        if v.p.poll() is not None: raise SystemExit(f"{v.stopped()} while installing or starting Windows")
         t = v.text().lower()
-        if time.time() - noted > 180: noted = time.time(); print(f"{v.name}, {int(noted - start)} s:", " ".join(t.split())[:100], flush=True)
+        # The key wakes a screen that was turned off.
+        if time.time() - noted > 180: noted = time.time(); v.shot("so-far"); v.key("shift"); print(f"{v.name}, {int(noted - start)} s:", " ".join(t.split())[:100], flush=True)
         if any(g in t for g in goal) and not any(r[0] in t for r in rules):
             v.shot("goal"); return
         for words, answer in rules:
@@ -55,6 +56,8 @@ OOBE = [
     ("name your", lambda v: click(v, "Skip for now", "Skip")), ("continue with limited setup", lambda v: click(v, "Continue with limited setup")),
     # White on blue is hard to read, but the main button of these pages is always at the same place.
     ("review the license", lambda v: v.click(1053, 668)), ("choose privacy settings", lambda v: v.click(1053, 668)),
+    # The older pages, which Windows sometimes shows instead.
+    ("home country", next_), ("legal stuff", lambda v: click(v, "Accept")),
 ]
 disk = lambda name, gb: sh(f"rm -f /mnt/{name}.img; truncate -s {gb}G /mnt/{name}.img; echo /mnt/{name}.img")
 
@@ -143,7 +146,9 @@ def installer():
 def rescue():
     """Windows that cannot start any more is repaired from the rescue USB."""
     dev = sh("sudo losetup -fP --show /mnt/c.img")
-    sh(f"mkdir -p /tmp/esp; sudo mount {dev}p1 /tmp/esp && sudo rm -rf /tmp/esp/EFI/Microsoft /tmp/esp/EFI/Boot; ls -R /tmp/esp; sudo umount /tmp/esp; sudo losetup -d {dev}")
+    sh(f"mkdir -p /tmp/esp; sudo mount {dev}p1 /tmp/esp && sudo rm -rf /tmp/esp/EFI/Microsoft /tmp/esp/EFI/Boot; ls -R /tmp/esp; sudo umount /tmp/esp")
+    # HIBR at the start: asleep, not shut down.
+    sh(f"sudo mount -o ro {dev}p3 /tmp/esp && sudo head -c 32 /tmp/esp/hiberfil.sys | xxd; sudo umount /tmp/esp; sudo losetup -d {dev}")
     v = VM(["/mnt/c.img"], name="broken", usb=False, snapshot=True)
     v.see(120, "Shell>", "No bootable", "not found", "PXE"); v.stop()
     v = VM(["/mnt/rescue.img", "/mnt/c.img"], name="rescue")

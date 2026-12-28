@@ -405,7 +405,7 @@ impl Queue {
 
     /// Runs the list and removes each finished step. Stops at the first problem.
     pub fn apply(&mut self, progress: &mut dyn FnMut(usize, u64, u64) -> bool) -> Res<()> {
-        ready(&self.base)?;
+        ready(&self.base, &self.steps)?;
         let mut expected = self.base.clone();
         let mut n = 0;
         self.notes.clear();

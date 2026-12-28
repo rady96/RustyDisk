@@ -171,7 +171,7 @@ pub fn snapshot() -> io::Result<Vec<Disk>> {
 }
 
 /// Checked once, before the first step.
-pub(crate) fn ready(_: &[Disk]) -> Res<()> {
+pub(crate) fn ready(_: &[Disk], _: &[crate::ops::Step]) -> Res<()> {
     Ok(())
 }
 
