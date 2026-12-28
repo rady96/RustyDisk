@@ -142,7 +142,7 @@ Merging partitions, converting data disks between MBR and GPT without erasing th
 
 - **Try it before you need it.** It works in virtual machines, with a USB or PS/2 mouse. On the one real PC started from it, an earlier version opened but did not respond to clicks. The likely cause is fixed, but nobody has confirmed that on a real PC yet. The keyboard works too: Tab, the arrow keys and Enter.
 - Drive health, optimizing and making another rescue USB are not available there.
-- RustyDisk will not change disks from the USB while a Windows on the PC is asleep. Choose **Restart** in Windows first, not **Shut down**.
+- While a Windows on the PC is asleep, the only change RustyDisk makes from the USB is **Repair startup files**, for a Windows that does not start. For anything else, choose **Restart** in Windows first, not **Shut down**.
 - Keep the USB plugged in. The progress of partition moves is saved on it.
 
 ## Known issue
